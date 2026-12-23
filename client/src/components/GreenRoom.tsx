@@ -55,6 +55,14 @@ export function GreenRoom({ room, isHost, onBack, onJoin }: GreenRoomProps) {
   const [loadingMedia, setLoadingMedia] = useState(true);
   const [hasCameraTrack, setHasCameraTrack] = useState(false);
 
+  // Prefetch MeetingRoom chunk while host previews camera so Start Meeting is instant
+  useEffect(() => {
+    const id = window.setTimeout(() => {
+      import('./MeetingRoom').catch(() => {});
+    }, 150);
+    return () => window.clearTimeout(id);
+  }, []);
+
   // Acquire hardware media ONCE per device selection — toggling mic/cam never restarts camera
   useEffect(() => {
     let active = true;

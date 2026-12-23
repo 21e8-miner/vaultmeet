@@ -91,7 +91,7 @@ export const VideoTile = React.memo(function VideoTile({
         autoPlay
         playsInline
         muted={isSelf}
-        className={`w-full h-full ${
+        className={`w-full h-full transform-gpu ${
           participant.screenSharing ? 'object-contain bg-black' : 'object-cover'
         } ${shouldMirror ? '-scale-x-100' : ''} ${showVideo ? 'opacity-100' : 'opacity-0'}`}
       />

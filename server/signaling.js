@@ -146,9 +146,11 @@ export class SignalingHub {
   broadcastToRoom(roomId, payload, excludePeerId = null) {
     const state = this.rooms.get(roomId);
     if (!state) return;
+    // Serialize JSON once per broadcast instead of once per recipient
+    const encoded = JSON.stringify(payload);
     for (const [peerId, participant] of state.participants.entries()) {
-      if (peerId !== excludePeerId) {
-        safeSend(participant.ws, payload);
+      if (peerId !== excludePeerId && participant.ws && participant.ws.readyState === 1) {
+        participant.ws.send(encoded);
       }
     }
   }

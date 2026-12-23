@@ -54,8 +54,8 @@ function tagTrackHints(stream: MediaStream) {
 }
 
 /**
- * Acquires camera + studio voice microphone gracefully.
- * If video fails, falls back to audio-only. If both fail, joins in listen/view-only mode.
+ * Acquires camera + studio voice microphone (with modern browser voiceIsolation).
+ * Falls back cleanly to audio-only or listen/view-only if hardware is missing or blocked.
  */
 export async function acquireUserMedia(opts: {
   audio: boolean;
@@ -81,14 +81,15 @@ export async function acquireUserMedia(opts: {
   const profile = VIDEO_QUALITY_PROFILES[opts.quality || 'auto'];
 
   const audioConstraint: boolean | MediaTrackConstraints = opts.audio
-    ? {
+    ? ({
         deviceId: opts.audioDeviceId ? { exact: opts.audioDeviceId } : undefined,
         sampleRate: { ideal: 48000 },
         channelCount: { ideal: 1 },
         echoCancellation: true,
         noiseSuppression: true,
         autoGainControl: true,
-      }
+        voiceIsolation: true,
+      } as MediaTrackConstraints)
     : false;
 
   const videoConstraint: boolean | MediaTrackConstraints = opts.video
@@ -158,7 +159,7 @@ export async function applyVideoQualityConstraints(
       frameRate: { ideal: profile.frameRate, max: 30 },
     });
   } catch {
-    // Some webcams ignore specific constraints cleanly
+    // ignore unsupported webcam constraint
   }
 }
 
@@ -173,7 +174,7 @@ export function stopMediaStream(stream: MediaStream | null | undefined) {
   }
 }
 
-// Single shared AudioContext across the app to avoid exhausting browser audio hardware contexts
+// Single shared AudioContext across the app
 let sharedAudioCtx: AudioContext | null = null;
 function getSharedAudioContext(): AudioContext | null {
   try {
@@ -193,8 +194,82 @@ function getSharedAudioContext(): AudioContext | null {
 }
 
 /**
- * Throttled audio level & speaking detector (uses shared AudioContext + speaking hold hysteresis
- * so React state never churns at 60fps).
+ * Mixes microphone audio with shared browser tab audio so presentations with video/sound
+ * work seamlessly without muting the presenter's voice.
+ */
+export function mixMicAndDisplayAudio(
+  micStream: MediaStream | null,
+  displayStream: MediaStream
+): { track: MediaStreamTrack; cleanup: () => void } | null {
+  const displayAudio = displayStream.getAudioTracks()[0];
+  if (!displayAudio) return null;
+
+  const micAudio = micStream?.getAudioTracks()[0];
+  if (!micAudio) {
+    return { track: displayAudio, cleanup: () => {} };
+  }
+
+  const ctx = getSharedAudioContext();
+  if (!ctx) return { track: displayAudio, cleanup: () => {} };
+
+  try {
+    const dest = ctx.createMediaStreamDestination();
+    const micSrc = ctx.createMediaStreamSource(new MediaStream([micAudio]));
+    const tabSrc = ctx.createMediaStreamSource(new MediaStream([displayAudio]));
+    const tabGain = ctx.createGain();
+    tabGain.gain.value = 0.85;
+    micSrc.connect(dest);
+    tabSrc.connect(tabGain);
+    tabGain.connect(dest);
+    const mixedTrack = dest.stream.getAudioTracks()[0];
+    return {
+      track: mixedTrack,
+      cleanup: () => {
+        try {
+          micSrc.disconnect();
+          tabSrc.disconnect();
+          tabGain.disconnect();
+          mixedTrack.stop();
+        } catch {
+          // ignore
+        }
+      },
+    };
+  } catch {
+    return { track: displayAudio, cleanup: () => {} };
+  }
+}
+
+/**
+ * Gentle synthesized Zoom-style chime (zero external audio files).
+ */
+export function playNotificationChime(kind: 'waiting' | 'joined') {
+  const ctx = getSharedAudioContext();
+  if (!ctx || ctx.state !== 'running') return;
+
+  try {
+    const now = ctx.currentTime;
+    const notes = kind === 'waiting' ? [587.33, 880] : [523.25, 659.25];
+    notes.forEach((freq, i) => {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'sine';
+      osc.frequency.setValueAtTime(freq, now + i * 0.11);
+      gain.gain.setValueAtTime(0.0001, now + i * 0.11);
+      gain.gain.exponentialRampToValueAtTime(0.06, now + i * 0.11 + 0.02);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + i * 0.11 + 0.24);
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + i * 0.11);
+      osc.stop(now + i * 0.11 + 0.26);
+    });
+  } catch {
+    // ignore autoplay restriction
+  }
+}
+
+/**
+ * Throttled audio level & speaking detector (shared AudioContext + speaking hold hysteresis).
  */
 export function createAudioLevelMonitor(
   stream: MediaStream | null,

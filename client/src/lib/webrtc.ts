@@ -11,6 +11,7 @@ interface PeerEntry {
   audioTransceiver: RTCRtpTransceiver;
   videoTransceiver: RTCRtpTransceiver;
   remoteStream: MediaStream;
+  pendingCandidates: RTCIceCandidateInit[];
   makingOffer: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
@@ -21,14 +22,12 @@ function pickPreferredVideoCodecs(): RTCRtpCodec[] | null {
   try {
     const caps = RTCRtpReceiver.getCapabilities?.('video');
     if (!caps?.codecs?.length) return null;
-    // Prefer modern high-efficiency & hardware-accelerated codecs (VP9 / H264 / AV1)
     const priority = ['video/vp9', 'video/h264', 'video/av1', 'video/vp8'];
-    const sorted = [...caps.codecs].sort((a, b) => {
+    return [...caps.codecs].sort((a, b) => {
       const ia = priority.indexOf(a.mimeType.toLowerCase());
       const ib = priority.indexOf(b.mimeType.toLowerCase());
       return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
     });
-    return sorted;
   } catch {
     return null;
   }
@@ -36,11 +35,11 @@ function pickPreferredVideoCodecs(): RTCRtpCodec[] | null {
 
 /**
  * High-performance Perfect-Negotiation WebRTC mesh:
- * - Pre-gathered ICE candidate pool + max-bundle for fast connections
+ * - Pre-gathered ICE pool + max-bundle + early ICE candidate buffering
  * - Preferred VP9/H264/AV1 video codecs
- * - Adaptive HD bitrates that scale smoothly with room size & screen sharing
- * - 96 kbps studio voice audio bitrate
- * - Live WebRTC getStats() network & resolution telemetry
+ * - Adaptive HD bitrates with automatic congestion step-down & recovery
+ * - 96 kbps studio voice audio bitrate & 3.5 Mbps detail screen sharing
+ * - Live WebRTC getStats() telemetry
  */
 export class WebRTCMesh {
   private selfPeerId: string;
@@ -55,6 +54,11 @@ export class WebRTCMesh {
   private qualityPreset: VideoQualityPreset = 'auto';
   private isScreenSharing = false;
   private preferredCodecs: RTCRtpCodec[] | null;
+
+  // Automatic congestion adaptation state (when qualityPreset === 'auto')
+  private congestionScale = 1.0;
+  private poorTicks = 0;
+  private goodTicks = 0;
 
   constructor(opts: {
     selfPeerId: string;
@@ -78,6 +82,9 @@ export class WebRTCMesh {
 
   async setQualityPreset(preset: VideoQualityPreset) {
     this.qualityPreset = preset;
+    this.congestionScale = 1.0;
+    this.poorTicks = 0;
+    this.goodTicks = 0;
     await this.tuneAllSenders();
   }
 
@@ -87,18 +94,18 @@ export class WebRTCMesh {
   }
 
   private getTargetVideoBitrate(): number {
+    const scale = this.qualityPreset === 'auto' ? this.congestionScale : 1.0;
     if (this.isScreenSharing) {
-      return this.qualityPreset === 'saver' ? 1_400_000 : 3_500_000;
+      const base = this.qualityPreset === 'saver' ? 1_400_000 : 3_500_000;
+      return Math.max(800_000, Math.round(base * scale));
     }
     const base = VIDEO_QUALITY_PROFILES[this.qualityPreset].maxBitrate;
     const count = Math.max(1, this.peers.size);
-    if (count === 1) return base;
-    if (count <= 3) return Math.round(base * 0.68);
-    return Math.round(base * 0.42);
+    const roomFactor = count === 1 ? 1.0 : count <= 3 ? 0.68 : 0.42;
+    return Math.max(350_000, Math.round(base * roomFactor * scale));
   }
 
   private async tunePeerSenders(entry: PeerEntry) {
-    // Audio: 96 kbps crisp Opus voice
     try {
       const aSender = entry.audioTransceiver.sender;
       if (aSender.track) {
@@ -108,26 +115,27 @@ export class WebRTCMesh {
         await aSender.setParameters(params);
       }
     } catch {
-      // Browser may disallow setting audio parameters before negotiation settles
+      // ignore before negotiation settles
     }
 
-    // Video: Adaptive HD camera or sharp maintain-resolution screen share
     try {
       const vSender = entry.videoTransceiver.sender;
       if (vSender.track) {
         const params = vSender.getParameters();
         if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
         params.encodings[0].maxBitrate = this.getTargetVideoBitrate();
-        params.encodings[0].maxFramerate = this.isScreenSharing
+        const baseFps = this.isScreenSharing
           ? 30
           : VIDEO_QUALITY_PROFILES[this.qualityPreset].frameRate;
+        params.encodings[0].maxFramerate =
+          this.congestionScale < 0.5 && !this.isScreenSharing ? Math.min(20, baseFps) : baseFps;
         params.degradationPreference = this.isScreenSharing
           ? 'maintain-resolution'
           : 'maintain-framerate';
         await vSender.setParameters(params);
       }
     } catch {
-      // Safe fallback to browser defaults if constrained
+      // safe fallback
     }
   }
 
@@ -161,7 +169,7 @@ export class WebRTCMesh {
       try {
         videoTransceiver.setCodecPreferences(this.preferredCodecs);
       } catch {
-        // Ignore if browser rejects subset
+        // ignore
       }
     }
 
@@ -170,6 +178,7 @@ export class WebRTCMesh {
       audioTransceiver,
       videoTransceiver,
       remoteStream,
+      pendingCandidates: [],
       makingOffer: false,
       ignoreOffer: false,
       isSettingRemoteAnswerPending: false,
@@ -231,6 +240,18 @@ export class WebRTCMesh {
     this.ensurePeer(remotePeerId);
   }
 
+  private async flushPendingCandidates(entry: PeerEntry) {
+    if (!entry.pc.remoteDescription || entry.pendingCandidates.length === 0) return;
+    const queued = entry.pendingCandidates.splice(0, entry.pendingCandidates.length);
+    for (const candidate of queued) {
+      try {
+        await entry.pc.addIceCandidate(candidate);
+      } catch {
+        // ignore stale candidate
+      }
+    }
+  }
+
   async handleSignal(fromPeerId: string, data: SignalPayload) {
     if (fromPeerId === this.selfPeerId) return;
     const entry = this.ensurePeer(fromPeerId);
@@ -251,6 +272,9 @@ export class WebRTCMesh {
         await pc.setRemoteDescription(description);
         entry.isSettingRemoteAnswerPending = false;
 
+        // Flush any ICE candidates that arrived before remoteDescription was ready
+        await this.flushPendingCandidates(entry);
+
         if (description.type === 'offer') {
           await pc.setLocalDescription();
           if (pc.localDescription) {
@@ -258,6 +282,10 @@ export class WebRTCMesh {
           }
         }
       } else if (data.candidate) {
+        if (!pc.remoteDescription) {
+          entry.pendingCandidates.push(data.candidate);
+          return;
+        }
         try {
           await pc.addIceCandidate(data.candidate);
         } catch (err) {
@@ -374,8 +402,29 @@ export class WebRTCMesh {
       packetsTotal > 0 ? Math.round((packetsLost / packetsTotal) * 1000) / 10 : 0;
 
     let status: NetworkQualitySnapshot['status'] = 'good';
-    if ((rttMs !== null && rttMs > 280) || packetLossPct > 5) status = 'poor';
-    else if ((rttMs !== null && rttMs > 130) || packetLossPct > 1.5) status = 'fair';
+    if ((rttMs !== null && rttMs > 280) || packetLossPct > 4) status = 'poor';
+    else if ((rttMs !== null && rttMs > 135) || packetLossPct > 1.5) status = 'fair';
+
+    // Automatic congestion adaptation when in Auto mode
+    if (this.qualityPreset === 'auto') {
+      if (status === 'poor') {
+        this.poorTicks += 1;
+        this.goodTicks = 0;
+        if (this.poorTicks >= 2 && this.congestionScale > 0.35) {
+          this.congestionScale = this.congestionScale > 0.65 ? 0.65 : 0.35;
+          this.poorTicks = 0;
+          this.tuneAllSenders();
+        }
+      } else if (status === 'good') {
+        this.goodTicks += 1;
+        this.poorTicks = 0;
+        if (this.goodTicks >= 3 && this.congestionScale < 1.0) {
+          this.congestionScale = this.congestionScale < 0.65 ? 0.65 : 1.0;
+          this.goodTicks = 0;
+          this.tuneAllSenders();
+        }
+      }
+    }
 
     return {
       status,

@@ -8,6 +8,7 @@ interface AuthContextValue {
   allowedRoom: RoomSummary | null;
   demoMode: boolean;
   iceServers: RTCIceServer[];
+  setIceServers: (servers: RTCIceServer[]) => void;
   refresh: () => Promise<void>;
   login: (email: string, password: string) => Promise<SessionInfo>;
   register: (payload: {
@@ -33,15 +34,18 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [demoMode, setDemoMode] = useState(true);
   const [iceServers, setIceServers] = useState<RTCIceServer[]>([
     { urls: 'stun:stun.l.google.com:19302' },
+    { urls: 'stun:stun1.l.google.com:19302' },
+    { urls: 'stun:stun.cloudflare.com:3478' },
   ]);
 
+  // Single startup request (/api/auth/me includes iceServers & demoMode)
   const refresh = useCallback(async () => {
     try {
-      const [me, cfg] = await Promise.all([api.getMe(), api.getConfig()]);
+      const me = await api.getMe();
       setSession(me.authenticated ? me.session : null);
       setAllowedRoom(me.allowedRoom || null);
       setDemoMode(me.demoMode);
-      if (cfg.iceServers?.length) setIceServers(cfg.iceServers);
+      if (me.iceServers?.length) setIceServers(me.iceServers);
     } catch {
       setSession(null);
       setAllowedRoom(null);
@@ -51,6 +55,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   useEffect(() => {
+    // Skip /api/auth/me on direct /join/:code pages so invite links open with 1 fewer request
+    const isDirectInvite =
+      /^\/join\/[^/]+/i.test(window.location.pathname) ||
+      new URLSearchParams(window.location.search).has('code') ||
+      new URLSearchParams(window.location.search).has('invite');
+    if (isDirectInvite) {
+      setLoading(false);
+      return;
+    }
     refresh();
   }, [refresh]);
 
@@ -95,6 +108,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         allowedRoom,
         demoMode,
         iceServers,
+        setIceServers,
         refresh,
         login,
         register,

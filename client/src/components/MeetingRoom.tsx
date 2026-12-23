@@ -16,6 +16,8 @@ import {
   applyVideoQualityConstraints,
   createAudioLevelMonitor,
   enumerateMediaDevices,
+  mixMicAndDisplayAudio,
+  playNotificationChime,
   stopMediaStream,
 } from '../lib/media';
 import { LocalMeetingRecorder, WebRTCMesh } from '../lib/webrtc';
@@ -170,12 +172,14 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
   const [showSecurity, setShowSecurity] = useState(false);
   const [showCodeModal, setShowCodeModal] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [pushToTalkActive, setPushToTalkActive] = useState(false);
 
   const wsRef = useRef<WebSocket | null>(null);
   const meshRef = useRef<WebRTCMesh | null>(null);
   const recorderRef = useRef<LocalMeetingRecorder | null>(null);
   const localStreamRef = useRef<MediaStream | null>(initialStream);
   const displayStreamRef = useRef<MediaStream | null>(null);
+  const screenAudioCleanupRef = useRef<(() => void) | null>(null);
   const sidePanelRef = useRef(sidePanel);
   const selfPeerIdRef = useRef(selfPeerId);
   const audioEnabledRef = useRef(audioEnabled);
@@ -351,6 +355,7 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
             prev.some((p) => p.peerId === joined.peerId) ? prev : [...prev, joined]
           );
           meshRef.current?.connectToPeer(joined.peerId);
+          playNotificationChime('joined');
           showToast(`${joined.name} joined`);
           return;
         }
@@ -428,6 +433,7 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
             if (nextWaiting.length > prev.length) {
               const newest = nextWaiting[nextWaiting.length - 1];
               if (newest) {
+                playNotificationChime('waiting');
                 showToast(`${newest.name} is waiting to join`, {
                   actionLabel: 'Admit',
                   onAction: () => sendWs({ type: 'admit-peer', targetPeerId: newest.peerId }),
@@ -492,6 +498,7 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
       }
       meshRef.current?.closeAll();
       recorderRef.current?.stop();
+      screenAudioCleanupRef.current?.();
       stopMediaStream(localStreamRef.current);
       stopMediaStream(displayStreamRef.current);
     };
@@ -572,13 +579,17 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
   }, []);
 
   const stopScreenShare = useCallback(async () => {
+    screenAudioCleanupRef.current?.();
+    screenAudioCleanupRef.current = null;
     stopMediaStream(displayStreamRef.current);
     displayStreamRef.current = null;
     setDisplayStream(null);
     setScreenSharing(false);
 
     const camTrack = localStreamRef.current?.getVideoTracks()[0] || null;
+    const micTrack = localStreamRef.current?.getAudioTracks()[0] || null;
     await meshRef.current?.replaceVideoTrack(camTrack, false);
+    await meshRef.current?.replaceAudioTrack(micTrack);
     sendWs({ type: 'media-state', screenSharing: false, videoEnabled: Boolean(camTrack?.enabled) });
   }, [sendWs]);
 
@@ -598,7 +609,7 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
           height: { ideal: 1080 },
           frameRate: { ideal: 30 },
         },
-        audio: false,
+        audio: true,
       });
       const screenTrack = screen.getVideoTracks()[0];
       if (!screenTrack) return;
@@ -608,6 +619,13 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
       setScreenSharing(true);
       setViewMode('speaker');
       setPinnedPeerId(selfPeerIdRef.current);
+
+      // Mix shared browser tab audio with presenter's mic if tab audio was included
+      const mixed = mixMicAndDisplayAudio(localStreamRef.current, screen);
+      if (mixed) {
+        screenAudioCleanupRef.current = mixed.cleanup;
+        await meshRef.current?.replaceAudioTrack(mixed.track);
+      }
 
       await meshRef.current?.replaceVideoTrack(screenTrack, true);
       sendWs({ type: 'media-state', screenSharing: true });
@@ -717,6 +735,65 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
       return next;
     });
   }, [sendWs]);
+
+  // Familiar Zoom keyboard shortcuts (M: mute, V: video, H: hand, C: chat, P: participants, Hold Space: Push-to-Talk)
+  useEffect(() => {
+    if (phase !== 'in-call') return;
+    let pttHeld = false;
+
+    const isEditableTarget = (el: EventTarget | null) => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || el.isContentEditable;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.metaKey || e.ctrlKey || e.altKey || isEditableTarget(e.target)) return;
+
+      if (e.code === 'Space' && !e.repeat && !audioEnabledRef.current) {
+        const audioTrack = localStreamRef.current?.getAudioTracks()[0];
+        if (audioTrack && audioTrack.readyState === 'live') {
+          e.preventDefault();
+          pttHeld = true;
+          audioTrack.enabled = true;
+          setAudioEnabled(true);
+          setPushToTalkActive(true);
+          sendWs({ type: 'media-state', audioEnabled: true });
+        }
+        return;
+      }
+
+      if (e.repeat) return;
+      const key = e.key.toLowerCase();
+      if (key === 'm') handleToggleAudio();
+      else if (key === 'v') handleToggleVideo();
+      else if (key === 'h') handleToggleHand();
+      else if (key === 'c') handleToggleSidePanel('chat');
+      else if (key === 'p') handleToggleSidePanel('participants');
+      else if (e.key === 'Escape') {
+        setShowSecurity(false);
+        setShowCodeModal(false);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === 'Space' && pttHeld) {
+        pttHeld = false;
+        const audioTrack = localStreamRef.current?.getAudioTracks()[0];
+        if (audioTrack) audioTrack.enabled = false;
+        setAudioEnabled(false);
+        setPushToTalkActive(false);
+        sendWs({ type: 'media-state', audioEnabled: false });
+      }
+    };
+
+    window.addEventListener('keydown', onKeyDown);
+    window.addEventListener('keyup', onKeyUp);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      window.removeEventListener('keyup', onKeyUp);
+    };
+  }, [phase, handleToggleAudio, handleToggleVideo, handleToggleHand, handleToggleSidePanel, sendWs]);
 
   const handleSendReaction = useCallback(
     (emoji: string) => sendWs({ type: 'reaction', emoji }),
@@ -951,6 +1028,12 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
               </div>
             ))}
           </div>
+
+          {pushToTalkActive && (
+            <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-full bg-emerald-600/95 text-white text-xs font-medium shadow-lg">
+              Temporarily unmuted (Space)
+            </div>
+          )}
 
           {toast && (
             <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-xl bg-[#1c202c] border border-white/10 shadow-xl flex items-center gap-3 text-xs text-white">

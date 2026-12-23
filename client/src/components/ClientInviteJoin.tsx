@@ -35,7 +35,7 @@ function getInitials(name: string): string {
 }
 
 export function ClientInviteJoin({ inviteCode, onJoined, onCancel }: ClientInviteJoinProps) {
-  const { redeemCode } = useAuth();
+  const { redeemCode, setIceServers } = useAuth();
   const videoRef = useRef<HTMLVideoElement | null>(null);
   const meterBarRef = useRef<HTMLDivElement | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
@@ -65,21 +65,31 @@ export function ClientInviteJoin({ inviteCode, onJoined, onCancel }: ClientInvit
   const [loadingMedia, setLoadingMedia] = useState(true);
   const [hasCameraTrack, setHasCameraTrack] = useState(false);
 
-  // 1. Verify link without consuming it yet
+  // 1. Verify invite link + prefetch MeetingRoom chunk in parallel
   useEffect(() => {
     let active = true;
     setChecking(true);
     setLinkError(null);
+
+    // Warm MeetingRoom JS chunk in the background so clicking "Join Meeting" is instant
+    const prefetchTimer = window.setTimeout(() => {
+      import('./MeetingRoom').catch(() => {});
+    }, 150);
+
     api
       .previewInvite(inviteCode)
       .then((res) => {
         if (!active) return;
+        if (res.iceServers?.length) setIceServers(res.iceServers);
         setRoom(res.room);
         setBypassWaitingRoom(res.bypassWaitingRoom);
         if (res.suggestedName) setDisplayName(res.suggestedName);
       })
       .catch((err) => {
         if (!active) return;
+        // Stop early-started media if the invite link turned out invalid
+        stopMediaStream(streamRef.current);
+        streamRef.current = null;
         setLinkError(
           err instanceof Error
             ? err.message
@@ -91,12 +101,13 @@ export function ClientInviteJoin({ inviteCode, onJoined, onCancel }: ClientInvit
       });
     return () => {
       active = false;
+      window.clearTimeout(prefetchTimer);
     };
-  }, [inviteCode]);
+  }, [inviteCode, setIceServers]);
 
-  // 2. Acquire camera/mic ONCE per device choice (never re-opened when muting/unmuting)
+  // 2. Start camera/mic capture in parallel with invite check (saves 300-800ms)
   useEffect(() => {
-    if (!room) return;
+    if (linkError) return;
     let active = true;
     let stopMeter = () => {};
 
@@ -121,7 +132,6 @@ export function ClientInviteJoin({ inviteCode, onJoined, onCancel }: ClientInvit
       setMediaWarning(result.warning);
       setHasCameraTrack(result.hasVideo);
 
-      // Apply current toggle states immediately without re-opening hardware
       result.stream?.getAudioTracks().forEach((t) => {
         t.enabled = audioEnabled;
       });
@@ -133,7 +143,6 @@ export function ClientInviteJoin({ inviteCode, onJoined, onCancel }: ClientInvit
         videoRef.current.srcObject = result.hasVideo ? result.stream : null;
       }
 
-      // Direct DOM bar update — zero React re-renders per second
       stopMeter = createAudioLevelMonitor(
         result.stream,
         (lvl) => {
@@ -158,7 +167,14 @@ export function ClientInviteJoin({ inviteCode, onJoined, onCancel }: ClientInvit
       stopMeter();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [room, audioDeviceId, videoDeviceId]);
+  }, [linkError, audioDeviceId, videoDeviceId]);
+
+  // Attach already-warmed stream as soon as the preview <video> mounts after invite check completes
+  useEffect(() => {
+    if (!checking && room && videoRef.current && streamRef.current && hasCameraTrack) {
+      videoRef.current.srcObject = streamRef.current;
+    }
+  }, [checking, room, hasCameraTrack]);
 
   useEffect(() => {
     return () => {

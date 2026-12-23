@@ -45,6 +45,7 @@ export const api = {
       session: SessionInfo | null;
       allowedRoom?: RoomSummary | null;
       demoMode: boolean;
+      iceServers?: RTCIceServer[];
     }>('/api/auth/me'),
 
   login: (email: string, password: string) =>
@@ -65,6 +66,7 @@ export const api = {
       code: string;
       suggestedName: string;
       bypassWaitingRoom: boolean;
+      iceServers?: RTCIceServer[];
       room: RoomSummary;
     }>(`/api/auth/invite/${encodeURIComponent(code)}`),
 

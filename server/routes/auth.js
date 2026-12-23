@@ -60,7 +60,12 @@ export function createAuthRouter() {
 
   router.get('/me', (req, res) => {
     if (!req.session) {
-      return res.json({ authenticated: false, session: null, demoMode: config.demoMode });
+      return res.json({
+        authenticated: false,
+        session: null,
+        demoMode: config.demoMode,
+        iceServers: config.iceServers,
+      });
     }
     let allowedRoom = null;
     if (req.session.allowedRoomId) {
@@ -81,6 +86,7 @@ export function createAuthRouter() {
       session: serializeSession(req.session),
       allowedRoom,
       demoMode: config.demoMode,
+      iceServers: config.iceServers,
     });
   });
 
@@ -241,6 +247,7 @@ export function createAuthRouter() {
       code: canonicalCode,
       suggestedName: codeRecord.hasCustomLabel ? codeRecord.label : '',
       bypassWaitingRoom: Boolean(codeRecord.bypassWaitingRoom),
+      iceServers: config.iceServers,
       room: {
         id: room.id,
         code: room.code,
