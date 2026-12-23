@@ -1,0 +1,22 @@
+# Dependencies
+node_modules/
+client/node_modules/
+
+# Build output
+client/dist/
+*.tsbuildinfo
+
+# Runtime database & local state
+server/data/
+
+# Environment & logs
+.env
+.env.*
+*.log
+npm-debug.log*
+
+# OS / editor artifacts
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

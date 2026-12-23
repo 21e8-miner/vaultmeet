@@ -1,0 +1,511 @@
+import type { NetworkQualitySnapshot, VideoQualityPreset } from '../types';
+import { VIDEO_QUALITY_PROFILES } from './media';
+
+export interface SignalPayload {
+  description?: RTCSessionDescriptionInit;
+  candidate?: RTCIceCandidateInit;
+}
+
+interface PeerEntry {
+  pc: RTCPeerConnection;
+  audioTransceiver: RTCRtpTransceiver;
+  videoTransceiver: RTCRtpTransceiver;
+  remoteStream: MediaStream;
+  makingOffer: boolean;
+  ignoreOffer: boolean;
+  isSettingRemoteAnswerPending: boolean;
+  polite: boolean;
+}
+
+function pickPreferredVideoCodecs(): RTCRtpCodec[] | null {
+  try {
+    const caps = RTCRtpReceiver.getCapabilities?.('video');
+    if (!caps?.codecs?.length) return null;
+    // Prefer modern high-efficiency & hardware-accelerated codecs (VP9 / H264 / AV1)
+    const priority = ['video/vp9', 'video/h264', 'video/av1', 'video/vp8'];
+    const sorted = [...caps.codecs].sort((a, b) => {
+      const ia = priority.indexOf(a.mimeType.toLowerCase());
+      const ib = priority.indexOf(b.mimeType.toLowerCase());
+      return (ia === -1 ? 99 : ia) - (ib === -1 ? 99 : ib);
+    });
+    return sorted;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * High-performance Perfect-Negotiation WebRTC mesh:
+ * - Pre-gathered ICE candidate pool + max-bundle for fast connections
+ * - Preferred VP9/H264/AV1 video codecs
+ * - Adaptive HD bitrates that scale smoothly with room size & screen sharing
+ * - 96 kbps studio voice audio bitrate
+ * - Live WebRTC getStats() network & resolution telemetry
+ */
+export class WebRTCMesh {
+  private selfPeerId: string;
+  private iceServers: RTCIceServer[];
+  private sendSignal: (targetPeerId: string, data: SignalPayload) => void;
+  private onRemoteStream: (peerId: string, stream: MediaStream) => void;
+  private onConnectionState?: (peerId: string, state: RTCPeerConnectionState) => void;
+
+  private peers = new Map<string, PeerEntry>();
+  private currentAudioTrack: MediaStreamTrack | null = null;
+  private currentVideoTrack: MediaStreamTrack | null = null;
+  private qualityPreset: VideoQualityPreset = 'auto';
+  private isScreenSharing = false;
+  private preferredCodecs: RTCRtpCodec[] | null;
+
+  constructor(opts: {
+    selfPeerId: string;
+    iceServers: RTCIceServer[];
+    sendSignal: (targetPeerId: string, data: SignalPayload) => void;
+    onRemoteStream: (peerId: string, stream: MediaStream) => void;
+    onConnectionState?: (peerId: string, state: RTCPeerConnectionState) => void;
+  }) {
+    this.selfPeerId = opts.selfPeerId;
+    this.iceServers = opts.iceServers;
+    this.sendSignal = opts.sendSignal;
+    this.onRemoteStream = opts.onRemoteStream;
+    this.onConnectionState = opts.onConnectionState;
+    this.preferredCodecs = pickPreferredVideoCodecs();
+  }
+
+  setLocalTracks(audioTrack: MediaStreamTrack | null, videoTrack: MediaStreamTrack | null) {
+    this.currentAudioTrack = audioTrack;
+    this.currentVideoTrack = videoTrack;
+  }
+
+  async setQualityPreset(preset: VideoQualityPreset) {
+    this.qualityPreset = preset;
+    await this.tuneAllSenders();
+  }
+
+  async setScreenSharingMode(active: boolean) {
+    this.isScreenSharing = active;
+    await this.tuneAllSenders();
+  }
+
+  private getTargetVideoBitrate(): number {
+    if (this.isScreenSharing) {
+      return this.qualityPreset === 'saver' ? 1_400_000 : 3_500_000;
+    }
+    const base = VIDEO_QUALITY_PROFILES[this.qualityPreset].maxBitrate;
+    const count = Math.max(1, this.peers.size);
+    if (count === 1) return base;
+    if (count <= 3) return Math.round(base * 0.68);
+    return Math.round(base * 0.42);
+  }
+
+  private async tunePeerSenders(entry: PeerEntry) {
+    // Audio: 96 kbps crisp Opus voice
+    try {
+      const aSender = entry.audioTransceiver.sender;
+      if (aSender.track) {
+        const params = aSender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+        params.encodings[0].maxBitrate = 96_000;
+        await aSender.setParameters(params);
+      }
+    } catch {
+      // Browser may disallow setting audio parameters before negotiation settles
+    }
+
+    // Video: Adaptive HD camera or sharp maintain-resolution screen share
+    try {
+      const vSender = entry.videoTransceiver.sender;
+      if (vSender.track) {
+        const params = vSender.getParameters();
+        if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
+        params.encodings[0].maxBitrate = this.getTargetVideoBitrate();
+        params.encodings[0].maxFramerate = this.isScreenSharing
+          ? 30
+          : VIDEO_QUALITY_PROFILES[this.qualityPreset].frameRate;
+        params.degradationPreference = this.isScreenSharing
+          ? 'maintain-resolution'
+          : 'maintain-framerate';
+        await vSender.setParameters(params);
+      }
+    } catch {
+      // Safe fallback to browser defaults if constrained
+    }
+  }
+
+  private async tuneAllSenders() {
+    await Promise.all(Array.from(this.peers.values()).map((e) => this.tunePeerSenders(e)));
+  }
+
+  private ensurePeer(remotePeerId: string): PeerEntry {
+    const existing = this.peers.get(remotePeerId);
+    if (existing) return existing;
+
+    const pc = new RTCPeerConnection({
+      iceServers: this.iceServers,
+      iceCandidatePoolSize: 6,
+      bundlePolicy: 'max-bundle',
+      rtcpMuxPolicy: 'require',
+    });
+
+    const remoteStream = new MediaStream();
+    const polite = this.selfPeerId < remotePeerId;
+
+    const audioTransceiver = this.currentAudioTrack
+      ? pc.addTransceiver(this.currentAudioTrack, { direction: 'sendrecv' })
+      : pc.addTransceiver('audio', { direction: 'recvonly' });
+
+    const videoTransceiver = this.currentVideoTrack
+      ? pc.addTransceiver(this.currentVideoTrack, { direction: 'sendrecv' })
+      : pc.addTransceiver('video', { direction: 'recvonly' });
+
+    if (this.preferredCodecs && typeof videoTransceiver.setCodecPreferences === 'function') {
+      try {
+        videoTransceiver.setCodecPreferences(this.preferredCodecs);
+      } catch {
+        // Ignore if browser rejects subset
+      }
+    }
+
+    const entry: PeerEntry = {
+      pc,
+      audioTransceiver,
+      videoTransceiver,
+      remoteStream,
+      makingOffer: false,
+      ignoreOffer: false,
+      isSettingRemoteAnswerPending: false,
+      polite,
+    };
+    this.peers.set(remotePeerId, entry);
+
+    pc.ontrack = (event) => {
+      const track = event.track;
+      for (const old of remoteStream.getTracks()) {
+        if (old.kind === track.kind && old.id !== track.id) {
+          remoteStream.removeTrack(old);
+        }
+      }
+      if (!remoteStream.getTrackById(track.id)) {
+        remoteStream.addTrack(track);
+      }
+      this.onRemoteStream(remotePeerId, new MediaStream(remoteStream.getTracks()));
+    };
+
+    pc.onicecandidate = ({ candidate }) => {
+      if (candidate) {
+        this.sendSignal(remotePeerId, { candidate: candidate.toJSON() });
+      }
+    };
+
+    pc.onnegotiationneeded = async () => {
+      try {
+        entry.makingOffer = true;
+        await pc.setLocalDescription();
+        if (pc.localDescription) {
+          this.sendSignal(remotePeerId, { description: pc.localDescription.toJSON() });
+        }
+      } catch (err) {
+        console.warn('[WebRTC] negotiationneeded error:', err);
+      } finally {
+        entry.makingOffer = false;
+      }
+    };
+
+    pc.oniceconnectionstatechange = () => {
+      if (pc.iceConnectionState === 'failed') {
+        pc.restartIce();
+      }
+    };
+
+    pc.onconnectionstatechange = () => {
+      this.onConnectionState?.(remotePeerId, pc.connectionState);
+      if (pc.connectionState === 'connected') {
+        this.tuneAllSenders();
+      }
+    };
+
+    return entry;
+  }
+
+  connectToPeer(remotePeerId: string) {
+    if (remotePeerId === this.selfPeerId) return;
+    this.ensurePeer(remotePeerId);
+  }
+
+  async handleSignal(fromPeerId: string, data: SignalPayload) {
+    if (fromPeerId === this.selfPeerId) return;
+    const entry = this.ensurePeer(fromPeerId);
+    const { pc } = entry;
+
+    try {
+      if (data.description) {
+        const description = data.description;
+        const readyForOffer =
+          !entry.makingOffer &&
+          (pc.signalingState === 'stable' || entry.isSettingRemoteAnswerPending);
+        const offerCollision = description.type === 'offer' && !readyForOffer;
+
+        entry.ignoreOffer = !entry.polite && offerCollision;
+        if (entry.ignoreOffer) return;
+
+        entry.isSettingRemoteAnswerPending = description.type === 'answer';
+        await pc.setRemoteDescription(description);
+        entry.isSettingRemoteAnswerPending = false;
+
+        if (description.type === 'offer') {
+          await pc.setLocalDescription();
+          if (pc.localDescription) {
+            this.sendSignal(fromPeerId, { description: pc.localDescription.toJSON() });
+          }
+        }
+      } else if (data.candidate) {
+        try {
+          await pc.addIceCandidate(data.candidate);
+        } catch (err) {
+          if (!entry.ignoreOffer) {
+            console.warn('[WebRTC] addIceCandidate error:', err);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[WebRTC] handleSignal error:', err);
+    }
+  }
+
+  async replaceAudioTrack(track: MediaStreamTrack | null) {
+    this.currentAudioTrack = track;
+    for (const entry of this.peers.values()) {
+      try {
+        await entry.audioTransceiver.sender.replaceTrack(track);
+        const nextDir: RTCRtpTransceiverDirection = track ? 'sendrecv' : 'recvonly';
+        if (entry.audioTransceiver.direction !== nextDir) {
+          entry.audioTransceiver.direction = nextDir;
+        }
+        await this.tunePeerSenders(entry);
+      } catch (err) {
+        console.warn('[WebRTC] replaceAudioTrack error:', err);
+      }
+    }
+  }
+
+  async replaceVideoTrack(track: MediaStreamTrack | null, screenSharing = false) {
+    this.currentVideoTrack = track;
+    this.isScreenSharing = screenSharing;
+    if (track && 'contentHint' in track) {
+      try {
+        track.contentHint = screenSharing ? 'detail' : 'motion';
+      } catch {
+        // ignore
+      }
+    }
+    for (const entry of this.peers.values()) {
+      try {
+        await entry.videoTransceiver.sender.replaceTrack(track);
+        const nextDir: RTCRtpTransceiverDirection = track ? 'sendrecv' : 'recvonly';
+        if (entry.videoTransceiver.direction !== nextDir) {
+          entry.videoTransceiver.direction = nextDir;
+        }
+        await this.tunePeerSenders(entry);
+      } catch (err) {
+        console.warn('[WebRTC] replaceVideoTrack error:', err);
+      }
+    }
+  }
+
+  async collectStats(): Promise<NetworkQualitySnapshot> {
+    if (this.peers.size === 0) {
+      const vTrack = this.currentVideoTrack;
+      const settings = vTrack?.getSettings?.();
+      return {
+        status: 'idle',
+        rttMs: null,
+        packetLossPct: 0,
+        resolution:
+          settings?.width && settings?.height ? `${settings.width}×${settings.height}` : null,
+        fps: settings?.frameRate ? Math.round(settings.frameRate) : null,
+      };
+    }
+
+    let rttSum = 0;
+    let rttCount = 0;
+    let packetsLost = 0;
+    let packetsTotal = 0;
+    let bestWidth = 0;
+    let bestHeight = 0;
+    let bestFps = 0;
+
+    for (const entry of this.peers.values()) {
+      try {
+        const stats = await entry.pc.getStats();
+        stats.forEach((report) => {
+          if (
+            report.type === 'candidate-pair' &&
+            report.state === 'succeeded' &&
+            typeof report.currentRoundTripTime === 'number'
+          ) {
+            rttSum += report.currentRoundTripTime * 1000;
+            rttCount += 1;
+          }
+          if (report.type === 'inbound-rtp' && (report.kind === 'video' || report.kind === 'audio')) {
+            const lost = Number(report.packetsLost || 0);
+            const recv = Number(report.packetsReceived || 0);
+            packetsLost += Math.max(0, lost);
+            packetsTotal += Math.max(0, lost) + Math.max(0, recv);
+          }
+          if (
+            (report.type === 'outbound-rtp' || report.type === 'inbound-rtp') &&
+            report.kind === 'video' &&
+            report.frameWidth &&
+            report.frameHeight
+          ) {
+            if (report.frameWidth * report.frameHeight >= bestWidth * bestHeight) {
+              bestWidth = report.frameWidth;
+              bestHeight = report.frameHeight;
+              bestFps = Math.round(report.framesPerSecond || bestFps);
+            }
+          }
+        });
+      } catch {
+        // ignore closed pc
+      }
+    }
+
+    const rttMs = rttCount > 0 ? Math.round(rttSum / rttCount) : null;
+    const packetLossPct =
+      packetsTotal > 0 ? Math.round((packetsLost / packetsTotal) * 1000) / 10 : 0;
+
+    let status: NetworkQualitySnapshot['status'] = 'good';
+    if ((rttMs !== null && rttMs > 280) || packetLossPct > 5) status = 'poor';
+    else if ((rttMs !== null && rttMs > 130) || packetLossPct > 1.5) status = 'fair';
+
+    return {
+      status,
+      rttMs,
+      packetLossPct,
+      resolution: bestWidth && bestHeight ? `${bestWidth}×${bestHeight}` : null,
+      fps: bestFps || null,
+    };
+  }
+
+  removePeer(remotePeerId: string) {
+    const entry = this.peers.get(remotePeerId);
+    if (!entry) return;
+    try {
+      entry.pc.close();
+    } catch {
+      // ignore
+    }
+    this.peers.delete(remotePeerId);
+    this.tuneAllSenders();
+  }
+
+  closeAll() {
+    for (const peerId of Array.from(this.peers.keys())) {
+      this.removePeer(peerId);
+    }
+  }
+}
+
+/**
+ * Local browser-based WebM meeting recorder (high-bitrate VP9/Opus).
+ */
+export class LocalMeetingRecorder {
+  private recorder: MediaRecorder | null = null;
+  private chunks: Blob[] = [];
+  private captureStream: MediaStream | null = null;
+  private audioCtx: AudioContext | null = null;
+
+  async start(localAudioStream: MediaStream | null, onEnded?: () => void): Promise<void> {
+    if (!navigator.mediaDevices?.getDisplayMedia || typeof MediaRecorder === 'undefined') {
+      throw new Error('Browser recording is not supported in this browser.');
+    }
+
+    const displayStream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 30 } },
+      audio: true,
+    });
+    this.captureStream = displayStream;
+
+    const tracks: MediaStreamTrack[] = [...displayStream.getVideoTracks()];
+    const hasDisplayAudio = displayStream.getAudioTracks().length > 0;
+    const hasLocalAudio = Boolean(localAudioStream && localAudioStream.getAudioTracks().length > 0);
+
+    if (hasDisplayAudio && hasLocalAudio && localAudioStream) {
+      const AudioCtx =
+        window.AudioContext ||
+        (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
+      this.audioCtx = new AudioCtx();
+      const dest = this.audioCtx.createMediaStreamDestination();
+      this.audioCtx.createMediaStreamSource(displayStream).connect(dest);
+      this.audioCtx.createMediaStreamSource(localAudioStream).connect(dest);
+      tracks.push(...dest.stream.getAudioTracks());
+    } else if (hasDisplayAudio) {
+      tracks.push(...displayStream.getAudioTracks());
+    } else if (hasLocalAudio && localAudioStream) {
+      tracks.push(...localAudioStream.getAudioTracks());
+    }
+
+    const combined = new MediaStream(tracks);
+    const mimeType = MediaRecorder.isTypeSupported('video/webm;codecs=vp9,opus')
+      ? 'video/webm;codecs=vp9,opus'
+      : MediaRecorder.isTypeSupported('video/webm')
+        ? 'video/webm'
+        : '';
+
+    this.chunks = [];
+    this.recorder = mimeType
+      ? new MediaRecorder(combined, { mimeType, videoBitsPerSecond: 3_500_000 })
+      : new MediaRecorder(combined);
+
+    this.recorder.ondataavailable = (ev) => {
+      if (ev.data && ev.data.size > 0) this.chunks.push(ev.data);
+    };
+
+    this.recorder.onstop = () => {
+      this.downloadRecording();
+      this.cleanup();
+      onEnded?.();
+    };
+
+    displayStream.getVideoTracks()[0]?.addEventListener('ended', () => {
+      if (this.recorder && this.recorder.state !== 'inactive') {
+        this.recorder.stop();
+      }
+    });
+
+    this.recorder.start(1000);
+  }
+
+  stop() {
+    if (this.recorder && this.recorder.state !== 'inactive') {
+      this.recorder.stop();
+    } else {
+      this.cleanup();
+    }
+  }
+
+  private downloadRecording() {
+    if (this.chunks.length === 0) return;
+    const blob = new Blob(this.chunks, { type: 'video/webm' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+    a.href = url;
+    a.download = `VaultMeet-Recording-${stamp}.webm`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
+
+  private cleanup() {
+    if (this.captureStream) {
+      for (const t of this.captureStream.getTracks()) t.stop();
+      this.captureStream = null;
+    }
+    if (this.audioCtx) {
+      this.audioCtx.close().catch(() => {});
+      this.audioCtx = null;
+    }
+    this.recorder = null;
+  }
+}

@@ -1,0 +1,1039 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  LayoutGrid,
+  Lock,
+  ShieldCheck,
+  Signal,
+  SignalHigh,
+  SignalLow,
+  SignalMedium,
+  SquareUser,
+  UserCheck,
+} from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
+import {
+  acquireUserMedia,
+  applyVideoQualityConstraints,
+  createAudioLevelMonitor,
+  enumerateMediaDevices,
+  stopMediaStream,
+} from '../lib/media';
+import { LocalMeetingRecorder, WebRTCMesh } from '../lib/webrtc';
+import type {
+  ChatMessage,
+  FloatingReaction,
+  MediaDevicesSnapshot,
+  NetworkQualitySnapshot,
+  Participant,
+  PreJoinConfig,
+  RoomSummary,
+  VideoQualityPreset,
+  WaitingGuest,
+} from '../types';
+import { ControlBar } from './ControlBar';
+import { OneTimeCodeModal } from './OneTimeCodeModal';
+import { SecurityPopover } from './SecurityPopover';
+import { SidePanel } from './SidePanel';
+import { VideoTile } from './VideoTile';
+import { WaitingRoomView } from './WaitingRoomView';
+
+interface MeetingRoomProps {
+  initialRoom: RoomSummary;
+  preJoin: PreJoinConfig;
+  initialStream: MediaStream | null;
+  onExit: (message?: string) => void;
+}
+
+function formatDuration(ms: number): string {
+  const totalSec = Math.max(0, Math.floor(ms / 1000));
+  const hrs = Math.floor(totalSec / 3600);
+  const mins = Math.floor((totalSec % 3600) / 60);
+  const secs = totalSec % 60;
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+// Isolated timer component so 1Hz ticks never re-render VideoTiles or ControlBar
+const MeetingTimer = React.memo(function MeetingTimer({ startedAt }: { startedAt: number }) {
+  const [now, setNow] = useState(() => Date.now());
+  useEffect(() => {
+    const id = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(id);
+  }, []);
+  return (
+    <span className="text-xs font-mono tabular-nums text-slate-400 hidden sm:inline">
+      {formatDuration(now - startedAt)}
+    </span>
+  );
+});
+
+const SignalIndicator = React.memo(function SignalIndicator({
+  stats,
+  reconnecting,
+}: {
+  stats: NetworkQualitySnapshot;
+  reconnecting: boolean;
+}) {
+  if (reconnecting) {
+    return (
+      <span className="text-[11px] text-amber-300 flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-500/15">
+        <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+        Reconnecting…
+      </span>
+    );
+  }
+
+  const color =
+    stats.status === 'poor'
+      ? 'text-red-400'
+      : stats.status === 'fair'
+        ? 'text-amber-400'
+        : 'text-emerald-400';
+
+  const Icon =
+    stats.status === 'poor'
+      ? SignalLow
+      : stats.status === 'fair'
+        ? SignalMedium
+        : stats.status === 'good'
+          ? SignalHigh
+          : Signal;
+
+  const tooltip = [
+    stats.resolution ? `${stats.resolution}${stats.fps ? ` @ ${stats.fps}fps` : ''}` : 'HD Ready',
+    stats.rttMs !== null ? `${stats.rttMs}ms ping` : null,
+    stats.packetLossPct > 0 ? `${stats.packetLossPct}% loss` : null,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  return (
+    <span
+      title={tooltip}
+      className={`hidden md:inline-flex items-center gap-1 text-[11px] ${color} px-1.5 py-0.5 rounded bg-white/[0.04]`}
+    >
+      <Icon className="w-3.5 h-3.5" />
+      {stats.rttMs !== null ? (
+        <span className="font-mono tabular-nums text-slate-300">{stats.rttMs}ms</span>
+      ) : (
+        <span className="text-slate-400">HD</span>
+      )}
+    </span>
+  );
+});
+
+export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: MeetingRoomProps) {
+  const { session, iceServers } = useAuth();
+
+  const [phase, setPhase] = useState<'connecting' | 'waiting' | 'in-call'>('connecting');
+  const [reconnecting, setReconnecting] = useState(false);
+  const [room, setRoom] = useState<RoomSummary>(initialRoom);
+  const [selfPeerId, setSelfPeerId] = useState<string>('');
+  const [isHost, setIsHost] = useState<boolean>(false);
+  const [startedAt, setStartedAt] = useState<number>(Date.now());
+
+  const [participants, setParticipants] = useState<Participant[]>([]);
+  const [waiting, setWaiting] = useState<WaitingGuest[]>([]);
+  const [messages, setMessages] = useState<ChatMessage[]>([]);
+  const [unreadChat, setUnreadChat] = useState(0);
+  const [reactions, setReactions] = useState<FloatingReaction[]>([]);
+  const [toast, setToast] = useState<{ text: string; actionLabel?: string; onAction?: () => void } | null>(null);
+  const [networkStats, setNetworkStats] = useState<NetworkQualitySnapshot>({
+    status: 'idle',
+    rttMs: null,
+    packetLossPct: 0,
+    resolution: null,
+    fps: null,
+  });
+
+  const [localStream, setLocalStream] = useState<MediaStream | null>(initialStream);
+  const [displayStream, setDisplayStream] = useState<MediaStream | null>(null);
+  const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
+  const [speakingPeers, setSpeakingPeers] = useState<Record<string, boolean>>({});
+  const [audioEnabled, setAudioEnabled] = useState(preJoin.audioEnabled);
+  const [videoEnabled, setVideoEnabled] = useState(preJoin.videoEnabled);
+  const [videoQuality, setVideoQuality] = useState<VideoQualityPreset>('auto');
+  const [screenSharing, setScreenSharing] = useState(false);
+  const [handRaised, setHandRaised] = useState(false);
+  const [mirrorVideo, setMirrorVideo] = useState(preJoin.mirrorVideo);
+  const [selectedAudioId, setSelectedAudioId] = useState(preJoin.audioDeviceId);
+  const [selectedVideoId, setSelectedVideoId] = useState(preJoin.videoDeviceId);
+  const [devices, setDevices] = useState<MediaDevicesSnapshot>({
+    cameras: [],
+    microphones: [],
+    speakers: [],
+  });
+
+  const [viewMode, setViewMode] = useState<'gallery' | 'speaker'>('gallery');
+  const [pinnedPeerId, setPinnedPeerId] = useState<string | null>(null);
+  const [sidePanel, setSidePanel] = useState<'participants' | 'chat' | null>(null);
+  const [showSecurity, setShowSecurity] = useState(false);
+  const [showCodeModal, setShowCodeModal] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+
+  const wsRef = useRef<WebSocket | null>(null);
+  const meshRef = useRef<WebRTCMesh | null>(null);
+  const recorderRef = useRef<LocalMeetingRecorder | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(initialStream);
+  const displayStreamRef = useRef<MediaStream | null>(null);
+  const sidePanelRef = useRef(sidePanel);
+  const selfPeerIdRef = useRef(selfPeerId);
+  const audioEnabledRef = useRef(audioEnabled);
+  const videoEnabledRef = useRef(videoEnabled);
+  const videoQualityRef = useRef(videoQuality);
+  const intentionalCloseRef = useRef(false);
+  const onExitRef = useRef(onExit);
+  const toastTimerRef = useRef<number | null>(null);
+
+  sidePanelRef.current = sidePanel;
+  selfPeerIdRef.current = selfPeerId;
+  audioEnabledRef.current = audioEnabled;
+  videoEnabledRef.current = videoEnabled;
+  videoQualityRef.current = videoQuality;
+  onExitRef.current = onExit;
+
+  const showToast = useCallback(
+    (text: string, opts?: { actionLabel?: string; onAction?: () => void }) => {
+      if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
+      setToast({ text, ...opts });
+      toastTimerRef.current = window.setTimeout(() => setToast(null), 5000);
+    },
+    []
+  );
+
+  const sendWs = useCallback((payload: Record<string, unknown>) => {
+    const ws = wsRef.current;
+    if (ws && ws.readyState === WebSocket.OPEN) {
+      ws.send(JSON.stringify(payload));
+    }
+  }, []);
+
+  useEffect(() => {
+    enumerateMediaDevices().then(setDevices);
+  }, []);
+
+  // Poll lightweight WebRTC network telemetry every 4 seconds
+  useEffect(() => {
+    if (phase !== 'in-call') return;
+    let active = true;
+    const poll = async () => {
+      if (!active || !meshRef.current) return;
+      const snap = await meshRef.current.collectStats();
+      if (active) setNetworkStats(snap);
+    };
+    poll();
+    const id = window.setInterval(poll, 4000);
+    return () => {
+      active = false;
+      window.clearInterval(id);
+    };
+  }, [phase]);
+
+  // Monitor local speaking indicator (throttled + shared AudioContext)
+  useEffect(() => {
+    if (!selfPeerId || !localStream) return;
+    return createAudioLevelMonitor(
+      localStream,
+      (_lvl, speaking) => {
+        setSpeakingPeers((prev) =>
+          prev[selfPeerId] === speaking ? prev : { ...prev, [selfPeerId]: speaking }
+        );
+      },
+      { intervalMs: 120, holdMs: 450 }
+    );
+  }, [selfPeerId, localStream]);
+
+  // Monitor remote speaking indicators
+  useEffect(() => {
+    const cleanups: Array<() => void> = [];
+    for (const [peerId, stream] of Object.entries(remoteStreams)) {
+      if (stream.getAudioTracks().length > 0) {
+        cleanups.push(
+          createAudioLevelMonitor(
+            stream,
+            (_lvl, speaking) => {
+              setSpeakingPeers((prev) =>
+                prev[peerId] === speaking ? prev : { ...prev, [peerId]: speaking }
+              );
+            },
+            { intervalMs: 120, holdMs: 450 }
+          )
+        );
+      }
+    }
+    return () => cleanups.forEach((fn) => fn());
+  }, [remoteStreams]);
+
+  // WebSocket signaling with automatic exponential-backoff reconnect on network blips
+  useEffect(() => {
+    intentionalCloseRef.current = false;
+    let reconnectAttempt = 0;
+    let reconnectTimer: number | null = null;
+
+    const connect = () => {
+      if (intentionalCloseRef.current) return;
+      const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const ws = new WebSocket(`${proto}//${window.location.host}/ws`);
+      wsRef.current = ws;
+
+      ws.onopen = () => {
+        reconnectAttempt = 0;
+        setReconnecting(false);
+        ws.send(
+          JSON.stringify({
+            type: 'join-room',
+            roomId: initialRoom.id,
+            audioEnabled: audioEnabledRef.current,
+            videoEnabled: videoEnabledRef.current,
+          })
+        );
+      };
+
+      ws.onmessage = (event) => {
+        let msg;
+        try {
+          msg = JSON.parse(event.data);
+        } catch {
+          return;
+        }
+
+        if (msg.type === 'waiting-room') {
+          setSelfPeerId(msg.selfPeerId);
+          setRoom(msg.room);
+          setPhase('waiting');
+          return;
+        }
+
+        if (msg.type === 'joined') {
+          setSelfPeerId(msg.selfPeerId);
+          selfPeerIdRef.current = msg.selfPeerId;
+          setIsHost(Boolean(msg.isHost));
+          setRoom(msg.room);
+          setStartedAt(msg.startedAt || Date.now());
+          setParticipants(msg.participants || []);
+          setWaiting(msg.waiting || []);
+          setMessages(msg.chatHistory || []);
+          setPhase('in-call');
+
+          meshRef.current?.closeAll();
+          const mesh = new WebRTCMesh({
+            selfPeerId: msg.selfPeerId,
+            iceServers,
+            sendSignal: (targetPeerId, data) => {
+              sendWs({ type: 'signal', targetPeerId, data });
+            },
+            onRemoteStream: (peerId, stream) => {
+              setRemoteStreams((prev) => ({ ...prev, [peerId]: stream }));
+            },
+          });
+
+          const currentStream = localStreamRef.current;
+          const audioTrack = currentStream?.getAudioTracks()[0] || null;
+          const videoTrack =
+            displayStreamRef.current?.getVideoTracks()[0] ||
+            currentStream?.getVideoTracks()[0] ||
+            null;
+          mesh.setLocalTracks(audioTrack, videoTrack);
+          mesh.setQualityPreset(videoQualityRef.current);
+          meshRef.current = mesh;
+
+          for (const p of (msg.participants || []) as Participant[]) {
+            if (p.peerId !== msg.selfPeerId) {
+              mesh.connectToPeer(p.peerId);
+            }
+          }
+          return;
+        }
+
+        if (msg.type === 'peer-joined') {
+          const joined: Participant = msg.participant;
+          setParticipants((prev) =>
+            prev.some((p) => p.peerId === joined.peerId) ? prev : [...prev, joined]
+          );
+          meshRef.current?.connectToPeer(joined.peerId);
+          showToast(`${joined.name} joined`);
+          return;
+        }
+
+        if (msg.type === 'peer-left') {
+          setParticipants((prev) => prev.filter((p) => p.peerId !== msg.peerId));
+          setRemoteStreams((prev) => {
+            const copy = { ...prev };
+            delete copy[msg.peerId];
+            return copy;
+          });
+          setPinnedPeerId((prev) => (prev === msg.peerId ? null : prev));
+          meshRef.current?.removePeer(msg.peerId);
+          return;
+        }
+
+        if (msg.type === 'signal') {
+          meshRef.current?.handleSignal(msg.fromPeerId, msg.data);
+          return;
+        }
+
+        if (msg.type === 'peer-media-updated') {
+          setParticipants((prev) =>
+            prev.map((p) =>
+              p.peerId === msg.peerId
+                ? {
+                    ...p,
+                    audioEnabled: msg.audioEnabled,
+                    videoEnabled: msg.videoEnabled,
+                    screenSharing: msg.screenSharing,
+                  }
+                : p
+            )
+          );
+          if (msg.screenSharing) {
+            setViewMode('speaker');
+            setPinnedPeerId(msg.peerId);
+          }
+          return;
+        }
+
+        if (msg.type === 'peer-hand-updated') {
+          setParticipants((prev) =>
+            prev.map((p) => (p.peerId === msg.peerId ? { ...p, handRaised: msg.handRaised } : p))
+          );
+          return;
+        }
+
+        if (msg.type === 'reaction') {
+          const item: FloatingReaction = {
+            id: msg.id,
+            peerId: msg.peerId,
+            senderName: msg.senderName,
+            emoji: msg.emoji,
+            leftPercent: 20 + Math.random() * 60,
+          };
+          setReactions((prev) => [...prev, item]);
+          window.setTimeout(() => {
+            setReactions((prev) => prev.filter((r) => r.id !== item.id));
+          }, 2900);
+          return;
+        }
+
+        if (msg.type === 'chat-message') {
+          setMessages((prev) => [...prev, msg.message]);
+          if (sidePanelRef.current !== 'chat' && msg.message.senderPeerId !== selfPeerIdRef.current) {
+            setUnreadChat((c) => c + 1);
+          }
+          return;
+        }
+
+        if (msg.type === 'waiting-updated') {
+          const nextWaiting: WaitingGuest[] = msg.waiting || [];
+          setWaiting((prev) => {
+            if (nextWaiting.length > prev.length) {
+              const newest = nextWaiting[nextWaiting.length - 1];
+              if (newest) {
+                showToast(`${newest.name} is waiting to join`, {
+                  actionLabel: 'Admit',
+                  onAction: () => sendWs({ type: 'admit-peer', targetPeerId: newest.peerId }),
+                });
+              }
+            }
+            return nextWaiting;
+          });
+          return;
+        }
+
+        if (msg.type === 'room-settings-updated') {
+          setRoom(msg.room);
+          return;
+        }
+
+        if (msg.type === 'force-mute') {
+          const stream = localStreamRef.current;
+          if (stream) {
+            stream.getAudioTracks().forEach((t) => {
+              t.enabled = false;
+            });
+          }
+          setAudioEnabled(false);
+          showToast('The host muted your microphone');
+          return;
+        }
+
+        if (
+          msg.type === 'join-rejected' ||
+          msg.type === 'denied' ||
+          msg.type === 'removed' ||
+          msg.type === 'meeting-ended'
+        ) {
+          intentionalCloseRef.current = true;
+          onExitRef.current(msg.reason || 'Meeting ended.');
+        }
+      };
+
+      ws.onclose = () => {
+        if (intentionalCloseRef.current) return;
+        if (reconnectAttempt < 5) {
+          reconnectAttempt += 1;
+          setReconnecting(true);
+          const delayMs = Math.min(8000, 800 * Math.pow(1.8, reconnectAttempt - 1));
+          reconnectTimer = window.setTimeout(connect, delayMs);
+        } else {
+          onExitRef.current('Connection lost. Please rejoin the meeting.');
+        }
+      };
+    };
+
+    connect();
+
+    return () => {
+      intentionalCloseRef.current = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      try {
+        wsRef.current?.close();
+      } catch {
+        // ignore
+      }
+      meshRef.current?.closeAll();
+      recorderRef.current?.stop();
+      stopMediaStream(localStreamRef.current);
+      stopMediaStream(displayStreamRef.current);
+    };
+  }, [initialRoom.id, iceServers, sendWs, showToast]);
+
+  const handleToggleAudio = useCallback(async () => {
+    let stream = localStreamRef.current;
+    const existingTrack = stream?.getAudioTracks()[0];
+
+    if (existingTrack && existingTrack.readyState === 'live') {
+      const next = !audioEnabledRef.current;
+      existingTrack.enabled = next;
+      setAudioEnabled(next);
+      sendWs({ type: 'media-state', audioEnabled: next });
+      return;
+    }
+
+    if (!audioEnabledRef.current) {
+      const res = await acquireUserMedia({
+        audio: true,
+        video: false,
+        audioDeviceId: selectedAudioId || undefined,
+      });
+      const newTrack = res.stream?.getAudioTracks()[0];
+      if (!newTrack) {
+        showToast(res.warning || 'Microphone not available.');
+        return;
+      }
+      stream = stream ? new MediaStream([...stream.getTracks(), newTrack]) : new MediaStream([newTrack]);
+      localStreamRef.current = stream;
+      setLocalStream(stream);
+      await meshRef.current?.replaceAudioTrack(newTrack);
+      setAudioEnabled(true);
+      sendWs({ type: 'media-state', audioEnabled: true });
+    }
+  }, [selectedAudioId, sendWs, showToast]);
+
+  const handleToggleVideo = useCallback(async () => {
+    let stream = localStreamRef.current;
+    const existingTrack = stream?.getVideoTracks()[0];
+
+    if (existingTrack && existingTrack.readyState === 'live') {
+      const next = !videoEnabledRef.current;
+      existingTrack.enabled = next;
+      setVideoEnabled(next);
+      sendWs({ type: 'media-state', videoEnabled: next });
+      return;
+    }
+
+    if (!videoEnabledRef.current) {
+      const res = await acquireUserMedia({
+        audio: false,
+        video: true,
+        videoDeviceId: selectedVideoId || undefined,
+        quality: videoQualityRef.current,
+      });
+      const newTrack = res.stream?.getVideoTracks()[0];
+      if (!newTrack) {
+        showToast(res.warning || 'Camera not available.');
+        return;
+      }
+      stream = stream ? new MediaStream([...stream.getTracks(), newTrack]) : new MediaStream([newTrack]);
+      localStreamRef.current = stream;
+      setLocalStream(stream);
+      if (!screenSharing) {
+        await meshRef.current?.replaceVideoTrack(newTrack, false);
+      }
+      setVideoEnabled(true);
+      sendWs({ type: 'media-state', videoEnabled: true });
+    }
+  }, [selectedVideoId, screenSharing, sendWs, showToast]);
+
+  const handleChangeVideoQuality = useCallback(async (preset: VideoQualityPreset) => {
+    setVideoQuality(preset);
+    const camTrack = localStreamRef.current?.getVideoTracks()[0];
+    await applyVideoQualityConstraints(camTrack, preset);
+    await meshRef.current?.setQualityPreset(preset);
+  }, []);
+
+  const stopScreenShare = useCallback(async () => {
+    stopMediaStream(displayStreamRef.current);
+    displayStreamRef.current = null;
+    setDisplayStream(null);
+    setScreenSharing(false);
+
+    const camTrack = localStreamRef.current?.getVideoTracks()[0] || null;
+    await meshRef.current?.replaceVideoTrack(camTrack, false);
+    sendWs({ type: 'media-state', screenSharing: false, videoEnabled: Boolean(camTrack?.enabled) });
+  }, [sendWs]);
+
+  const handleToggleScreenShare = useCallback(async () => {
+    if (screenSharing) {
+      await stopScreenShare();
+      return;
+    }
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      showToast('Screen sharing is not supported in this browser.');
+      return;
+    }
+    try {
+      const screen = await navigator.mediaDevices.getDisplayMedia({
+        video: {
+          width: { ideal: 1920 },
+          height: { ideal: 1080 },
+          frameRate: { ideal: 30 },
+        },
+        audio: false,
+      });
+      const screenTrack = screen.getVideoTracks()[0];
+      if (!screenTrack) return;
+
+      displayStreamRef.current = screen;
+      setDisplayStream(screen);
+      setScreenSharing(true);
+      setViewMode('speaker');
+      setPinnedPeerId(selfPeerIdRef.current);
+
+      await meshRef.current?.replaceVideoTrack(screenTrack, true);
+      sendWs({ type: 'media-state', screenSharing: true });
+      screenTrack.onended = () => {
+        stopScreenShare();
+      };
+    } catch {
+      // Canceled
+    }
+  }, [screenSharing, stopScreenShare, sendWs, showToast]);
+
+  const handleChangeAudioDevice = useCallback(async (deviceId: string) => {
+    setSelectedAudioId(deviceId);
+    const res = await acquireUserMedia({
+      audio: true,
+      video: false,
+      audioDeviceId: deviceId || undefined,
+    });
+    const newTrack = res.stream?.getAudioTracks()[0];
+    if (!newTrack) return;
+    newTrack.enabled = audioEnabledRef.current;
+    const current = localStreamRef.current || new MediaStream();
+    current.getAudioTracks().forEach((t) => {
+      t.stop();
+      current.removeTrack(t);
+    });
+    current.addTrack(newTrack);
+    const nextStream = new MediaStream(current.getTracks());
+    localStreamRef.current = nextStream;
+    setLocalStream(nextStream);
+    await meshRef.current?.replaceAudioTrack(newTrack);
+  }, []);
+
+  const handleChangeVideoDevice = useCallback(
+    async (deviceId: string) => {
+      setSelectedVideoId(deviceId);
+      const res = await acquireUserMedia({
+        audio: false,
+        video: true,
+        videoDeviceId: deviceId || undefined,
+        quality: videoQualityRef.current,
+      });
+      const newTrack = res.stream?.getVideoTracks()[0];
+      if (!newTrack) return;
+      newTrack.enabled = videoEnabledRef.current;
+      const current = localStreamRef.current || new MediaStream();
+      current.getVideoTracks().forEach((t) => {
+        t.stop();
+        current.removeTrack(t);
+      });
+      current.addTrack(newTrack);
+      const nextStream = new MediaStream(current.getTracks());
+      localStreamRef.current = nextStream;
+      setLocalStream(nextStream);
+      if (!screenSharing) {
+        await meshRef.current?.replaceVideoTrack(newTrack, false);
+      }
+    },
+    [screenSharing]
+  );
+
+  const handleToggleRecord = useCallback(async () => {
+    if (isRecording) {
+      recorderRef.current?.stop();
+      setIsRecording(false);
+      showToast('Recording saved to your downloads.');
+      return;
+    }
+    try {
+      const rec = new LocalMeetingRecorder();
+      recorderRef.current = rec;
+      await rec.start(localStreamRef.current, () => setIsRecording(false));
+      setIsRecording(true);
+      showToast('Recording started.');
+    } catch {
+      // Canceled
+    }
+  }, [isRecording, showToast]);
+
+  const handleToggleSidePanel = useCallback((panel: 'participants' | 'chat') => {
+    setSidePanel((prev) => {
+      const next = prev === panel ? null : panel;
+      if (next === 'chat') setUnreadChat(0);
+      return next;
+    });
+  }, []);
+
+  const handleTogglePin = useCallback((id: string) => {
+    setPinnedPeerId((prev) => (prev === id ? null : id));
+    setViewMode('speaker');
+  }, []);
+
+  const handleHostMute = useCallback(
+    (id: string) => sendWs({ type: 'host-mute-peer', targetPeerId: id }),
+    [sendWs]
+  );
+
+  const handleHostRemove = useCallback(
+    (id: string) => sendWs({ type: 'host-remove-peer', targetPeerId: id }),
+    [sendWs]
+  );
+
+  const handleToggleHand = useCallback(() => {
+    setHandRaised((prev) => {
+      const next = !prev;
+      sendWs({ type: 'raise-hand', raised: next });
+      return next;
+    });
+  }, [sendWs]);
+
+  const handleSendReaction = useCallback(
+    (emoji: string) => sendWs({ type: 'reaction', emoji }),
+    [sendWs]
+  );
+
+  const handleToggleSecurity = useCallback(() => setShowSecurity((v) => !v), []);
+  const handleOpenInvite = useCallback(() => setShowCodeModal(true), []);
+  const handleToggleMirror = useCallback(() => setMirrorVideo((m) => !m), []);
+
+  const handleLeave = useCallback(() => {
+    intentionalCloseRef.current = true;
+    onExit('You left the meeting.');
+  }, [onExit]);
+
+  const handleEndForAll = useCallback(() => {
+    intentionalCloseRef.current = true;
+    sendWs({ type: 'host-end-meeting' });
+    onExit('Meeting ended for all participants.');
+  }, [sendWs, onExit]);
+
+  const getStreamForPeer = useCallback(
+    (peerId: string): MediaStream | null => {
+      if (peerId === selfPeerId) {
+        return screenSharing && displayStream ? displayStream : localStream;
+      }
+      return remoteStreams[peerId] || null;
+    },
+    [selfPeerId, screenSharing, displayStream, localStream, remoteStreams]
+  );
+
+  const spotlightPeer = useMemo(() => {
+    if (participants.length === 0) return null;
+    if (pinnedPeerId) {
+      const pinned = participants.find((p) => p.peerId === pinnedPeerId);
+      if (pinned) return pinned;
+    }
+    const sharer = participants.find((p) => p.screenSharing);
+    if (sharer) return sharer;
+    const speaker = participants.find((p) => speakingPeers[p.peerId] && p.peerId !== selfPeerId);
+    if (speaker) return speaker;
+    return participants.find((p) => p.peerId !== selfPeerId) || participants[0];
+  }, [participants, pinnedPeerId, speakingPeers, selfPeerId]);
+
+  const gridClass = useMemo(() => {
+    const n = participants.length;
+    if (n <= 1) return 'grid-cols-1 max-w-4xl mx-auto';
+    if (n === 2) return 'grid-cols-1 md:grid-cols-2 max-w-6xl mx-auto';
+    if (n <= 4) return 'grid-cols-1 sm:grid-cols-2 max-w-6xl mx-auto';
+    if (n <= 6) return 'grid-cols-2 lg:grid-cols-3';
+    return 'grid-cols-2 md:grid-cols-3 lg:grid-cols-4';
+  }, [participants.length]);
+
+  if (phase === 'connecting') {
+    return (
+      <div className="min-h-screen bg-[#0f1117] flex flex-col items-center justify-center gap-3 text-slate-400">
+        <div className="w-8 h-8 rounded-full border-2 border-[#2d8cff] border-t-transparent animate-spin" />
+        <p className="text-sm">Joining meeting…</p>
+      </div>
+    );
+  }
+
+  if (phase === 'waiting') {
+    return (
+      <WaitingRoomView
+        room={room}
+        localStream={localStream}
+        videoEnabled={videoEnabled}
+        mirrorVideo={mirrorVideo}
+        onLeave={() => {
+          intentionalCloseRef.current = true;
+          onExit('You left the waiting room.');
+        }}
+      />
+    );
+  }
+
+  return (
+    <div className="h-screen w-screen bg-[#0f1117] flex flex-col overflow-hidden relative">
+      {/* Minimal Classic Zoom Top Bar */}
+      <header className="h-12 px-4 flex items-center justify-between gap-3 z-30 shrink-0">
+        <div className="relative flex items-center gap-2.5 min-w-0">
+          <button
+            type="button"
+            onClick={handleToggleSecurity}
+            title="Meeting Info & Security"
+            className="w-7 h-7 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 flex items-center justify-center text-emerald-400 transition cursor-pointer shrink-0"
+          >
+            <ShieldCheck className="w-4 h-4" />
+          </button>
+
+          <span className="text-sm font-medium text-white truncate">{room.title}</span>
+          <MeetingTimer startedAt={startedAt} />
+          <SignalIndicator stats={networkStats} reconnecting={reconnecting} />
+
+          {room.locked && <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+          {isRecording && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/20 text-red-300 text-[10px] font-semibold">
+              <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+              REC
+            </span>
+          )}
+
+          {showSecurity && (
+            <div className="absolute top-10 left-0 z-50">
+              <SecurityPopover
+                room={room}
+                isHost={isHost}
+                authMethod={session?.authMethod || 'account'}
+                onClose={() => setShowSecurity(false)}
+                onUpdateSettings={(updates) => sendWs({ type: 'host-update-settings', ...updates })}
+                onOpenAccessCodes={handleOpenInvite}
+              />
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-2">
+          {isHost && waiting.length > 0 && (
+            <button
+              type="button"
+              onClick={() => setSidePanel('participants')}
+              className="px-2.5 py-1 rounded-lg bg-amber-500/20 text-amber-300 text-xs font-medium flex items-center gap-1.5 cursor-pointer"
+            >
+              <UserCheck className="w-3.5 h-3.5" />
+              <span>{waiting.length} waiting</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={() => setViewMode((v) => (v === 'gallery' ? 'speaker' : 'gallery'))}
+            className="px-2.5 py-1.5 rounded-lg bg-white/[0.06] hover:bg-white/[0.11] text-xs text-slate-200 flex items-center gap-1.5 transition cursor-pointer"
+          >
+            {viewMode === 'gallery' ? (
+              <>
+                <SquareUser className="w-3.5 h-3.5" />
+                <span>Speaker View</span>
+              </>
+            ) : (
+              <>
+                <LayoutGrid className="w-3.5 h-3.5" />
+                <span>Gallery View</span>
+              </>
+            )}
+          </button>
+        </div>
+      </header>
+
+      {/* Main Video Stage + Side Panel */}
+      <div className="flex-1 flex min-h-0 relative">
+        <main className="flex-1 min-w-0 px-3 pb-3 flex flex-col relative overflow-hidden">
+          {viewMode === 'gallery' && (
+            <div className={`flex-1 w-full grid gap-3 auto-rows-fr ${gridClass}`}>
+              {participants.map((p) => (
+                <div key={p.peerId} className="min-h-[180px]">
+                  <VideoTile
+                    participant={p}
+                    stream={getStreamForPeer(p.peerId)}
+                    isSelf={p.peerId === selfPeerId}
+                    isSpeaking={Boolean(speakingPeers[p.peerId])}
+                    isPinned={pinnedPeerId === p.peerId}
+                    mirrorSelf={mirrorVideo}
+                    speakerDeviceId={preJoin.speakerDeviceId}
+                    viewerIsHost={isHost}
+                    onTogglePin={handleTogglePin}
+                    onHostMute={handleHostMute}
+                    onHostRemove={handleHostRemove}
+                  />
+                </div>
+              ))}
+            </div>
+          )}
+
+          {viewMode === 'speaker' && spotlightPeer && (
+            <div className="flex-1 flex flex-col lg:flex-row gap-3 min-h-0">
+              <div className="flex-1 min-h-0">
+                <VideoTile
+                  participant={spotlightPeer}
+                  stream={getStreamForPeer(spotlightPeer.peerId)}
+                  isSelf={spotlightPeer.peerId === selfPeerId}
+                  isSpeaking={Boolean(speakingPeers[spotlightPeer.peerId])}
+                  isPinned={pinnedPeerId === spotlightPeer.peerId}
+                  mirrorSelf={mirrorVideo}
+                  speakerDeviceId={preJoin.speakerDeviceId}
+                  viewerIsHost={isHost}
+                  onTogglePin={handleTogglePin}
+                  onHostMute={handleHostMute}
+                  onHostRemove={handleHostRemove}
+                />
+              </div>
+
+              {participants.length > 1 && (
+                <div className="flex lg:flex-col gap-2.5 lg:w-52 overflow-x-auto lg:overflow-y-auto shrink-0">
+                  {participants
+                    .filter((p) => p.peerId !== spotlightPeer.peerId)
+                    .map((p) => (
+                      <div key={p.peerId} className="w-40 lg:w-full aspect-video shrink-0">
+                        <VideoTile
+                          participant={p}
+                          stream={getStreamForPeer(p.peerId)}
+                          isSelf={p.peerId === selfPeerId}
+                          isSpeaking={Boolean(speakingPeers[p.peerId])}
+                          isPinned={pinnedPeerId === p.peerId}
+                          mirrorSelf={mirrorVideo}
+                          speakerDeviceId={preJoin.speakerDeviceId}
+                          viewerIsHost={isHost}
+                          compact
+                          onTogglePin={handleTogglePin}
+                          onHostMute={handleHostMute}
+                          onHostRemove={handleHostRemove}
+                        />
+                      </div>
+                    ))}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* Floating Reactions */}
+          <div className="pointer-events-none absolute inset-0 overflow-hidden z-20">
+            {reactions.map((r) => (
+              <div
+                key={r.id}
+                style={{ left: `${r.leftPercent}%` }}
+                className="absolute bottom-6 flex flex-col items-center animate-float-reaction"
+              >
+                <span className="text-4xl">{r.emoji}</span>
+                <span className="mt-1 px-2 py-0.5 rounded-full bg-black/70 text-[10px] text-white whitespace-nowrap">
+                  {r.senderName}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          {toast && (
+            <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 px-4 py-2 rounded-xl bg-[#1c202c] border border-white/10 shadow-xl flex items-center gap-3 text-xs text-white">
+              <span>{toast.text}</span>
+              {toast.actionLabel && toast.onAction && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    toast.onAction?.();
+                    setToast(null);
+                  }}
+                  className="px-2.5 py-1 rounded-lg bg-[#2d8cff] hover:bg-[#1a78f2] text-white font-medium cursor-pointer"
+                >
+                  {toast.actionLabel}
+                </button>
+              )}
+            </div>
+          )}
+        </main>
+
+        {sidePanel && (
+          <SidePanel
+            activeTab={sidePanel}
+            onChangeTab={(tab) => {
+              setSidePanel(tab);
+              if (tab === 'chat') setUnreadChat(0);
+            }}
+            onClose={() => setSidePanel(null)}
+            room={room}
+            selfPeerId={selfPeerId}
+            isHost={isHost}
+            participants={participants}
+            waiting={waiting}
+            messages={messages}
+            onAdmitPeer={(id) => sendWs({ type: 'admit-peer', targetPeerId: id })}
+            onAdmitAll={() => sendWs({ type: 'admit-all' })}
+            onDenyPeer={(id) => sendWs({ type: 'deny-peer', targetPeerId: id })}
+            onMutePeer={handleHostMute}
+            onMuteAll={() => sendWs({ type: 'host-mute-all' })}
+            onRemovePeer={handleHostRemove}
+            onSendChat={(text, toPeerId) => sendWs({ type: 'chat', text, toPeerId })}
+            onOpenAccessCodes={handleOpenInvite}
+          />
+        )}
+      </div>
+
+      <ControlBar
+        audioEnabled={audioEnabled}
+        videoEnabled={videoEnabled}
+        screenSharing={screenSharing}
+        canScreenShare={isHost || room.allowScreenShare !== false}
+        isRecording={isRecording}
+        handRaised={handRaised}
+        isHost={isHost}
+        participantCount={participants.length}
+        waitingCount={waiting.length}
+        unreadChatCount={unreadChat}
+        sidePanel={sidePanel}
+        devices={devices}
+        selectedAudioId={selectedAudioId}
+        selectedVideoId={selectedVideoId}
+        mirrorVideo={mirrorVideo}
+        videoQuality={videoQuality}
+        onToggleAudio={handleToggleAudio}
+        onToggleVideo={handleToggleVideo}
+        onToggleScreenShare={handleToggleScreenShare}
+        onToggleRecord={handleToggleRecord}
+        onToggleHand={handleToggleHand}
+        onSendReaction={handleSendReaction}
+        onToggleSidePanel={handleToggleSidePanel}
+        onToggleSecurity={handleToggleSecurity}
+        onOpenInvite={handleOpenInvite}
+        onChangeAudioDevice={handleChangeAudioDevice}
+        onChangeVideoDevice={handleChangeVideoDevice}
+        onChangeVideoQuality={handleChangeVideoQuality}
+        onToggleMirror={handleToggleMirror}
+        onLeave={handleLeave}
+        onEndForAll={handleEndForAll}
+      />
+
+      {showCodeModal && isHost && (
+        <OneTimeCodeModal room={room} onClose={() => setShowCodeModal(false)} />
+      )}
+    </div>
+  );
+}

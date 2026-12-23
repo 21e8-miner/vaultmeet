@@ -1,0 +1,151 @@
+import type { AccessCodeRecord, AuditLogEntry, RoomSummary, SessionInfo } from '../types';
+
+export class ApiError extends Error {
+  status: number;
+  requiresEmail?: boolean;
+
+  constructor(message: string, status: number, requiresEmail?: boolean) {
+    super(message);
+    this.status = status;
+    this.requiresEmail = requiresEmail;
+  }
+}
+
+async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers || {});
+  headers.set('X-Requested-With', 'VaultMeet');
+  if (options.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+
+  const res = await fetch(url, {
+    ...options,
+    headers,
+    credentials: 'include',
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new ApiError(
+      data?.error || `Request failed (${res.status})`,
+      res.status,
+      Boolean(data?.requiresEmail)
+    );
+  }
+  return data as T;
+}
+
+export const api = {
+  getConfig: () =>
+    request<{ iceServers: RTCIceServer[]; demoMode: boolean; encryption: string }>('/api/config'),
+
+  getMe: () =>
+    request<{
+      authenticated: boolean;
+      session: SessionInfo | null;
+      allowedRoom?: RoomSummary | null;
+      demoMode: boolean;
+    }>('/api/auth/me'),
+
+  login: (email: string, password: string) =>
+    request<{ authenticated: boolean; session: SessionInfo }>('/api/auth/login', {
+      method: 'POST',
+      body: JSON.stringify({ email, password }),
+    }),
+
+  register: (payload: { name: string; email: string; password: string; role: 'host' | 'client' }) =>
+    request<{ authenticated: boolean; session: SessionInfo }>('/api/auth/register', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  previewInvite: (code: string) =>
+    request<{
+      valid: boolean;
+      code: string;
+      suggestedName: string;
+      bypassWaitingRoom: boolean;
+      room: RoomSummary;
+    }>(`/api/auth/invite/${encodeURIComponent(code)}`),
+
+  redeemCode: (payload: { code: string; displayName: string; email?: string }) =>
+    request<{ authenticated: boolean; session: SessionInfo; room: RoomSummary }>(
+      '/api/auth/redeem-code',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  logout: () =>
+    request<{ ok: boolean }>('/api/auth/logout', {
+      method: 'POST',
+    }),
+
+  listRooms: () =>
+    request<{ rooms: RoomSummary[]; auditLogs: AuditLogEntry[] }>('/api/rooms'),
+
+  createRoom: (payload: {
+    title: string;
+    description?: string;
+    waitingRoomEnabled: boolean;
+    allowScreenShare: boolean;
+    allowChat: boolean;
+  }) =>
+    request<{ room: RoomSummary }>('/api/rooms', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  lookupRoom: (identifier: string) =>
+    request<{ room: RoomSummary; isHost: boolean }>(
+      `/api/rooms/lookup/${encodeURIComponent(identifier)}`
+    ),
+
+  updateRoom: (
+    roomId: string,
+    payload: Partial<{
+      title: string;
+      description: string;
+      waitingRoomEnabled: boolean;
+      locked: boolean;
+      allowScreenShare: boolean;
+      allowChat: boolean;
+    }>
+  ) =>
+    request<{ room: RoomSummary }>(`/api/rooms/${encodeURIComponent(roomId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteRoom: (roomId: string) =>
+    request<{ ok: boolean }>(`/api/rooms/${encodeURIComponent(roomId)}`, {
+      method: 'DELETE',
+    }),
+
+  listAccessCodes: (roomId: string) =>
+    request<{ codes: AccessCodeRecord[] }>(`/api/rooms/${encodeURIComponent(roomId)}/codes`),
+
+  createAccessCode: (
+    roomId: string,
+    payload: {
+      label?: string;
+      ttlMinutes: number;
+      bypassWaitingRoom: boolean;
+      reusable?: boolean;
+    }
+  ) =>
+    request<{ rawCode: string; code: AccessCodeRecord }>(
+      `/api/rooms/${encodeURIComponent(roomId)}/codes`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
+
+  revokeAccessCode: (roomId: string, codeId: string) =>
+    request<{ code: AccessCodeRecord }>(
+      `/api/rooms/${encodeURIComponent(roomId)}/codes/${encodeURIComponent(codeId)}`,
+      { method: 'DELETE' }
+    ),
+};

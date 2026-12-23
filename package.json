@@ -1,0 +1,19 @@
+{
+  "name": "vaultmeet",
+  "version": "1.0.0",
+  "description": "Zero-download browser video conferencing with secure client accounts and expiring one-time access codes",
+  "type": "module",
+  "scripts": {
+    "dev": "node --watch server/index.js",
+    "dev:client": "npm --prefix client run dev",
+    "build": "npm --prefix client run build",
+    "start": "node server/index.js",
+    "install:all": "npm install && npm --prefix client install"
+  },
+  "dependencies": {
+    "cookie-parser": "^1.4.7",
+    "express": "^4.21.2",
+    "helmet": "^8.1.0",
+    "ws": "^8.18.1"
+  }
+}
