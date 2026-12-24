@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Captions,
   LayoutGrid,
   Lock,
   ShieldCheck,
@@ -11,7 +12,9 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { LiveCaptionTranscriber, isLiveCaptionsSupported } from '../lib/captions';
 import {
+  acquireScreenWakeLock,
   acquireUserMedia,
   applyVideoQualityConstraints,
   createAudioLevelMonitor,
@@ -19,11 +22,13 @@ import {
   mixMicAndDisplayAudio,
   playNotificationChime,
   stopMediaStream,
+  subscribeDeviceChanges,
 } from '../lib/media';
 import { LocalMeetingRecorder, WebRTCMesh } from '../lib/webrtc';
 import type {
   ChatMessage,
   FloatingReaction,
+  LiveCaptionLine,
   MediaDevicesSnapshot,
   NetworkQualitySnapshot,
   Participant,
@@ -172,11 +177,15 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
   const [showSecurity, setShowSecurity] = useState(false);
   const [showCodeModal, setShowCodeModal] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [captionsEnabled, setCaptionsEnabled] = useState(false);
+  const [captions, setCaptions] = useState<LiveCaptionLine[]>([]);
   const [pushToTalkActive, setPushToTalkActive] = useState(false);
+  const captionsSupported = useMemo(() => isLiveCaptionsSupported(), []);
 
   const wsRef = useRef<WebSocket | null>(null);
   const meshRef = useRef<WebRTCMesh | null>(null);
   const recorderRef = useRef<LocalMeetingRecorder | null>(null);
+  const transcriberRef = useRef<LiveCaptionTranscriber | null>(null);
   const localStreamRef = useRef<MediaStream | null>(initialStream);
   const displayStreamRef = useRef<MediaStream | null>(null);
   const screenAudioCleanupRef = useRef<(() => void) | null>(null);
@@ -214,7 +223,110 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
 
   useEffect(() => {
     enumerateMediaDevices().then(setDevices);
+    return subscribeDeviceChanges(setDevices);
   }, []);
+
+  // Keep laptop/tablet/phone screen awake while in an active video meeting
+  useEffect(() => {
+    if (phase !== 'in-call') return;
+    return acquireScreenWakeLock();
+  }, [phase]);
+
+  // Recover automatically if an active USB / Bluetooth mic or camera disconnects mid-call
+  useEffect(() => {
+    if (!localStream || phase !== 'in-call') return;
+    const audioTrack = localStream.getAudioTracks()[0];
+    const videoTrack = localStream.getVideoTracks()[0];
+
+    const onMicEnded = async () => {
+      if (intentionalCloseRef.current) return;
+      setSelectedAudioId('');
+      const res = await acquireUserMedia({ audio: true, video: false });
+      const fallback = res.stream?.getAudioTracks()[0];
+      if (!fallback) return;
+      fallback.enabled = audioEnabledRef.current;
+      const current = localStreamRef.current || new MediaStream();
+      current.getAudioTracks().forEach((t) => current.removeTrack(t));
+      current.addTrack(fallback);
+      const next = new MediaStream(current.getTracks());
+      localStreamRef.current = next;
+      setLocalStream(next);
+      await meshRef.current?.replaceAudioTrack(fallback);
+      showToast('Microphone disconnected — switched to default mic');
+    };
+
+    const onCamEnded = async () => {
+      if (intentionalCloseRef.current) return;
+      setSelectedVideoId('');
+      const res = await acquireUserMedia({
+        audio: false,
+        video: true,
+        quality: videoQualityRef.current,
+      });
+      const fallback = res.stream?.getVideoTracks()[0];
+      if (!fallback) return;
+      fallback.enabled = videoEnabledRef.current;
+      const current = localStreamRef.current || new MediaStream();
+      current.getVideoTracks().forEach((t) => current.removeTrack(t));
+      current.addTrack(fallback);
+      const next = new MediaStream(current.getTracks());
+      localStreamRef.current = next;
+      setLocalStream(next);
+      if (!displayStreamRef.current) {
+        await meshRef.current?.replaceVideoTrack(fallback, false);
+      }
+      showToast('Camera disconnected — switched to default camera');
+    };
+
+    audioTrack?.addEventListener('ended', onMicEnded);
+    videoTrack?.addEventListener('ended', onCamEnded);
+    return () => {
+      audioTrack?.removeEventListener('ended', onMicEnded);
+      videoTrack?.removeEventListener('ended', onCamEnded);
+    };
+  }, [localStream, phase, showToast]);
+
+  // Manage local browser SpeechRecognition when Live Captions are enabled
+  useEffect(() => {
+    if (!captionsEnabled || phase !== 'in-call') {
+      transcriberRef.current?.stop();
+      transcriberRef.current = null;
+      return;
+    }
+
+    const pushCaptionLine = (peerId: string, senderName: string, text: string, isFinal: boolean) => {
+      const now = Date.now();
+      setCaptions((prev) => {
+        const filtered = prev.filter((c) => c.peerId !== peerId && now - c.updatedAt < 5500);
+        return [...filtered.slice(-2), { peerId, senderName, text, isFinal, updatedAt: now }];
+      });
+    };
+
+    const transcriber = new LiveCaptionTranscriber((text, isFinal) => {
+      const myName = session?.displayName || 'You';
+      const myId = selfPeerIdRef.current || 'self';
+      pushCaptionLine(myId, myName, text, isFinal);
+      sendWs({ type: 'caption', text, isFinal });
+    });
+    transcriberRef.current = transcriber;
+    transcriber.start(!audioEnabledRef.current);
+
+    const expiryTimer = window.setInterval(() => {
+      const cutoff = Date.now() - 5500;
+      setCaptions((prev) => (prev.some((c) => c.updatedAt < cutoff) ? prev.filter((c) => c.updatedAt >= cutoff) : prev));
+    }, 1500);
+
+    return () => {
+      window.clearInterval(expiryTimer);
+      transcriber.stop();
+      transcriberRef.current = null;
+    };
+  }, [captionsEnabled, phase, sendWs, session?.displayName]);
+
+  // Sync mute state into LiveCaptionTranscriber so muted speech is never transcribed
+  useEffect(() => {
+    transcriberRef.current?.setMuted(!audioEnabled);
+  }, [audioEnabled]);
 
   // Poll lightweight WebRTC network telemetry every 4 seconds
   useEffect(() => {
@@ -419,10 +531,40 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
           return;
         }
 
+        if (msg.type === 'caption') {
+          const now = Date.now();
+          setCaptions((prev) => {
+            const filtered = prev.filter(
+              (c) => c.peerId !== msg.peerId && now - c.updatedAt < 5500
+            );
+            return [
+              ...filtered.slice(-2),
+              {
+                peerId: msg.peerId,
+                senderName: msg.senderName,
+                text: msg.text,
+                isFinal: Boolean(msg.isFinal),
+                updatedAt: now,
+              },
+            ];
+          });
+          return;
+        }
+
         if (msg.type === 'chat-message') {
-          setMessages((prev) => [...prev, msg.message]);
-          if (sidePanelRef.current !== 'chat' && msg.message.senderPeerId !== selfPeerIdRef.current) {
+          const incoming: ChatMessage = msg.message;
+          setMessages((prev) => [...prev, incoming]);
+          if (sidePanelRef.current !== 'chat' && incoming.senderPeerId !== selfPeerIdRef.current) {
             setUnreadChat((c) => c + 1);
+            const snippet =
+              incoming.text.length > 48 ? `${incoming.text.slice(0, 48)}…` : incoming.text;
+            showToast(`${incoming.senderName}: ${snippet}`, {
+              actionLabel: 'Open Chat',
+              onAction: () => {
+                setSidePanel('chat');
+                setUnreadChat(0);
+              },
+            });
           }
           return;
         }
@@ -498,6 +640,7 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
       }
       meshRef.current?.closeAll();
       recorderRef.current?.stop();
+      transcriberRef.current?.stop();
       screenAudioCleanupRef.current?.();
       stopMediaStream(localStreamRef.current);
       stopMediaStream(displayStreamRef.current);
@@ -736,7 +879,15 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
     });
   }, [sendWs]);
 
-  // Familiar Zoom keyboard shortcuts (M: mute, V: video, H: hand, C: chat, P: participants, Hold Space: Push-to-Talk)
+  const handleToggleCaptions = useCallback(() => {
+    setCaptionsEnabled((prev) => {
+      const next = !prev;
+      showToast(next ? 'Live captions turned on' : 'Live captions turned off');
+      return next;
+    });
+  }, [showToast]);
+
+  // Familiar Zoom keyboard shortcuts (M: mute, V: video, H: hand, C: chat, P: participants, L: captions, Hold Space: Push-to-Talk)
   useEffect(() => {
     if (phase !== 'in-call') return;
     let pttHeld = false;
@@ -770,6 +921,7 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
       else if (key === 'h') handleToggleHand();
       else if (key === 'c') handleToggleSidePanel('chat');
       else if (key === 'p') handleToggleSidePanel('participants');
+      else if (key === 'l' && captionsSupported) handleToggleCaptions();
       else if (e.key === 'Escape') {
         setShowSecurity(false);
         setShowCodeModal(false);
@@ -793,7 +945,16 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [phase, handleToggleAudio, handleToggleVideo, handleToggleHand, handleToggleSidePanel, sendWs]);
+  }, [
+    phase,
+    captionsSupported,
+    handleToggleAudio,
+    handleToggleVideo,
+    handleToggleHand,
+    handleToggleSidePanel,
+    handleToggleCaptions,
+    sendWs,
+  ]);
 
   const handleSendReaction = useCallback(
     (emoji: string) => sendWs({ type: 'reaction', emoji }),
@@ -890,6 +1051,12 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
           <SignalIndicator stats={networkStats} reconnecting={reconnecting} />
 
           {room.locked && <Lock className="w-3.5 h-3.5 text-amber-400 shrink-0" />}
+          {captionsEnabled && (
+            <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-[#2d8cff]/20 text-[#7ab8ff] text-[10px] font-semibold">
+              <Captions className="w-3 h-3" aria-hidden="true" />
+              CC
+            </span>
+          )}
           {isRecording && (
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/20 text-red-300 text-[10px] font-semibold">
               <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
@@ -1029,6 +1196,26 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
             ))}
           </div>
 
+          {/* Live Closed Captions Overlay */}
+          {captionsEnabled && captions.length > 0 && (
+            <div
+              aria-live="polite"
+              className="pointer-events-none absolute bottom-5 left-1/2 -translate-x-1/2 z-25 w-full max-w-2xl px-4 flex flex-col items-center gap-1.5"
+            >
+              {captions.map((line) => (
+                <div
+                  key={line.peerId}
+                  className="px-3.5 py-1.5 rounded-xl bg-black/80 backdrop-blur-md border border-white/10 text-xs sm:text-sm text-white shadow-lg text-center max-w-full"
+                >
+                  <span className="font-semibold text-[#7ab8ff] mr-1.5">{line.senderName}:</span>
+                  <span className={line.isFinal ? 'text-white' : 'text-slate-200'}>
+                    {line.text}
+                  </span>
+                </div>
+              ))}
+            </div>
+          )}
+
           {pushToTalkActive && (
             <div className="absolute bottom-4 left-1/2 -translate-x-1/2 z-30 px-3.5 py-1.5 rounded-full bg-emerald-600/95 text-white text-xs font-medium shadow-lg">
               Temporarily unmuted (Space)
@@ -1086,6 +1273,8 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
         screenSharing={screenSharing}
         canScreenShare={isHost || room.allowScreenShare !== false}
         isRecording={isRecording}
+        captionsEnabled={captionsEnabled}
+        captionsSupported={captionsSupported}
         handRaised={handRaised}
         isHost={isHost}
         participantCount={participants.length}
@@ -1101,6 +1290,7 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
         onToggleVideo={handleToggleVideo}
         onToggleScreenShare={handleToggleScreenShare}
         onToggleRecord={handleToggleRecord}
+        onToggleCaptions={handleToggleCaptions}
         onToggleHand={handleToggleHand}
         onSendReaction={handleSendReaction}
         onToggleSidePanel={handleToggleSidePanel}

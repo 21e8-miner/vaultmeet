@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { Check, Link2, Lock, Settings2, ShieldCheck, X } from 'lucide-react';
 import { api } from '../lib/api';
 import type { AuthMethod, RoomSummary } from '../types';
@@ -19,8 +19,20 @@ export function SecurityPopover({
   onUpdateSettings,
   onOpenAccessCodes,
 }: SecurityPopoverProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
   const [copiedLink, setCopiedLink] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
+
+  // Outside-click light-dismiss
+  useEffect(() => {
+    const onPointerDown = (e: PointerEvent) => {
+      const el = containerRef.current;
+      if (!el || el.contains(e.target as Node)) return;
+      onClose();
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => document.removeEventListener('pointerdown', onPointerDown);
+  }, [onClose]);
 
   const copyFreshClientLink = async () => {
     setCreating(true);
@@ -43,18 +55,22 @@ export function SecurityPopover({
   };
 
   return (
-    <div className="w-80 rounded-2xl bg-[#1c202c] border border-white/10 shadow-2xl overflow-hidden text-left">
+    <div
+      ref={containerRef}
+      className="w-80 rounded-2xl bg-[#1c202c] border border-white/10 shadow-2xl overflow-hidden text-left"
+    >
       <div className="px-4 py-3 border-b border-white/[0.08] flex items-center justify-between">
         <div className="flex items-center gap-2 text-xs font-semibold text-white">
-          <ShieldCheck className="w-4 h-4 text-emerald-400" />
+          <ShieldCheck className="w-4 h-4 text-emerald-400" aria-hidden="true" />
           <span>Meeting Info</span>
         </div>
         <button
           type="button"
           onClick={onClose}
+          aria-label="Close meeting info"
           className="text-slate-400 hover:text-white cursor-pointer"
         >
-          <X className="w-4 h-4" />
+          <X className="w-4 h-4" aria-hidden="true" />
         </button>
       </div>
 
@@ -68,7 +84,7 @@ export function SecurityPopover({
             Host: <span className="text-slate-200">{room.hostName}</span>
           </div>
           <div className="flex items-center gap-1.5 text-emerald-400 pt-1">
-            <Lock className="w-3.5 h-3.5" />
+            <Lock className="w-3.5 h-3.5" aria-hidden="true" />
             <span>Encrypted browser connection</span>
           </div>
         </div>
@@ -82,8 +98,14 @@ export function SecurityPopover({
                 onClick={copyFreshClientLink}
                 className="flex-1 py-2 px-3 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] text-white font-medium flex items-center justify-center gap-1.5 cursor-pointer"
               >
-                {copiedLink ? <Check className="w-3.5 h-3.5" /> : <Link2 className="w-3.5 h-3.5" />}
-                <span>{copiedLink ? 'Client Link Copied' : creating ? 'Creating…' : 'Copy Client Link'}</span>
+                {copiedLink ? (
+                  <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
+                <span>
+                  {copiedLink ? 'Client Link Copied' : creating ? 'Creating…' : 'Copy Client Link'}
+                </span>
               </button>
 
               <button
@@ -92,10 +114,11 @@ export function SecurityPopover({
                   onClose();
                   onOpenAccessCodes();
                 }}
+                aria-label="Manage client links"
                 title="Manage client links"
                 className="p-2 rounded-xl bg-white/[0.07] hover:bg-white/[0.12] text-slate-200 cursor-pointer"
               >
-                <Settings2 className="w-4 h-4" />
+                <Settings2 className="w-4 h-4" aria-hidden="true" />
               </button>
             </div>
 

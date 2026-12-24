@@ -341,6 +341,32 @@ export class SignalingHub {
       }
 
       const state = this.getOrCreateRoomState(room.id);
+
+      // Evict any stale ghost socket from the same session (e.g. page refresh or Wi-Fi handoff)
+      for (const [oldPeerId, oldParticipant] of state.participants.entries()) {
+        if (oldParticipant.sessionId === session.id && oldPeerId !== peerId) {
+          state.participants.delete(oldPeerId);
+          this.broadcastToRoom(room.id, { type: 'peer-left', peerId: oldPeerId });
+          try {
+            oldParticipant.ws.meta.roomId = null;
+            oldParticipant.ws.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+      for (const [oldPeerId, oldWaiter] of state.waiting.entries()) {
+        if (oldWaiter.sessionId === session.id && oldPeerId !== peerId) {
+          state.waiting.delete(oldPeerId);
+          try {
+            oldWaiter.ws.meta.roomId = null;
+            oldWaiter.ws.close();
+          } catch {
+            // ignore
+          }
+        }
+      }
+
       const audioEnabled = Boolean(msg.audioEnabled);
       const videoEnabled = Boolean(msg.videoEnabled);
       ws.meta.roomId = room.id;
@@ -497,6 +523,21 @@ export class SignalingHub {
         peerId,
         senderName: self.name,
         emoji: msg.emoji,
+        timestamp: Date.now(),
+      });
+      return;
+    }
+
+    // 5.5 LIVE CLOSED CAPTIONS RELAY
+    if (msg.type === 'caption') {
+      const text = sanitizeText(msg.text, 280);
+      if (!text) return;
+      this.broadcastToRoom(roomId, {
+        type: 'caption',
+        peerId,
+        senderName: self.name,
+        text,
+        isFinal: Boolean(msg.isFinal),
         timestamp: Date.now(),
       });
       return;

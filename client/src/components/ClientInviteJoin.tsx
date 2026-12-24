@@ -15,6 +15,7 @@ import {
   createAudioLevelMonitor,
   enumerateMediaDevices,
   stopMediaStream,
+  subscribeDeviceChanges,
 } from '../lib/media';
 import type { MediaDevicesSnapshot, PreJoinConfig, RoomSummary } from '../types';
 
@@ -46,7 +47,13 @@ export function ClientInviteJoin({ inviteCode, onJoined, onCancel }: ClientInvit
   const [room, setRoom] = useState<RoomSummary | null>(null);
   const [bypassWaitingRoom, setBypassWaitingRoom] = useState(false);
 
-  const [displayName, setDisplayName] = useState('');
+  const [displayName, setDisplayName] = useState(() => {
+    try {
+      return localStorage.getItem('vm_client_name') || '';
+    } catch {
+      return '';
+    }
+  });
   const [joining, setJoining] = useState(false);
   const [submitError, setSubmitError] = useState<string | null>(null);
 
@@ -177,6 +184,10 @@ export function ClientInviteJoin({ inviteCode, onJoined, onCancel }: ClientInvit
   }, [checking, room, hasCameraTrack]);
 
   useEffect(() => {
+    return subscribeDeviceChanges(setDevices);
+  }, []);
+
+  useEffect(() => {
     return () => {
       if (!handedOffRef.current) {
         stopMediaStream(streamRef.current);
@@ -216,6 +227,11 @@ export function ClientInviteJoin({ inviteCode, onJoined, onCancel }: ClientInvit
     setSubmitError(null);
     setJoining(true);
     try {
+      try {
+        localStorage.setItem('vm_client_name', trimmed);
+      } catch {
+        // ignore private mode storage limits
+      }
       const { room: joinedRoom } = await redeemCode({
         code: inviteCode,
         displayName: trimmed,
@@ -372,9 +388,13 @@ export function ClientInviteJoin({ inviteCode, onJoined, onCancel }: ClientInvit
             )}
 
             <div className="space-y-1.5">
-              <label className="block text-xs font-medium text-slate-300">Your Name</label>
+              <label htmlFor="client-join-name" className="block text-xs font-medium text-slate-300">
+                Your Name
+              </label>
               <input
+                id="client-join-name"
                 type="text"
+                autoComplete="name"
                 autoFocus
                 required
                 minLength={2}

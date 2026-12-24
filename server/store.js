@@ -425,6 +425,7 @@ class Store {
       expiresAt: now + ttlMinutes * 60 * 1000,
       redeemedAt: null,
       redeemedByName: null,
+      redeemedBySessionId: null,
       revokedAt: null,
     };
     this.data.accessCodes.unshift(record);
@@ -451,12 +452,13 @@ class Store {
     return this.codesByHash.get(sha256(canonicalCode)) || null;
   }
 
-  markAccessCodeRedeemed(codeId, displayName) {
+  markAccessCodeRedeemed(codeId, displayName, sessionId = null) {
     const record = this.codesById.get(codeId);
     if (!record) return null;
     record.useCount = (record.useCount || 0) + 1;
     if (!record.reusable) {
       record.redeemedAt = Date.now();
+      if (sessionId) record.redeemedBySessionId = sessionId;
     }
     record.redeemedByName = displayName;
     this.addAudit({

@@ -14,6 +14,7 @@ import {
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import type { AuditLogEntry, RoomSummary } from '../types';
+import { ModalDialog } from './ModalDialog';
 import { OneTimeCodeModal } from './OneTimeCodeModal';
 
 interface HostDashboardProps {
@@ -383,90 +384,106 @@ export function HostDashboard({
 
       {/* New Meeting Modal */}
       {showNewModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-          <div className="w-full max-w-sm rounded-2xl bg-[#181b24] border border-white/10 shadow-2xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">New Meeting</h3>
-              <button
-                type="button"
-                onClick={() => setShowNewModal(false)}
-                className="text-slate-400 hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <form onSubmit={handleCreateAndStart} className="p-5 space-y-4">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">Meeting Name</label>
-                <input
-                  type="text"
-                  autoFocus
-                  value={newTitle}
-                  onChange={(e) => setNewTitle(e.target.value)}
-                  placeholder="e.g. Client Check-in"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#0f1117] border border-white/10 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-[#2d8cff]"
-                />
-              </div>
-
-              <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer">
-                <input
-                  type="checkbox"
-                  checked={newWaitingRoom}
-                  onChange={(e) => setNewWaitingRoom(e.target.checked)}
-                  className="accent-[#2d8cff]"
-                />
-                <span>Use Waiting Room (admit clients one by one)</span>
-              </label>
-
-              <button
-                type="submit"
-                disabled={creating}
-                className="w-full py-2.5 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] text-white text-sm font-semibold transition cursor-pointer"
-              >
-                {creating ? 'Starting…' : 'Start Meeting'}
-              </button>
-            </form>
+        <ModalDialog
+          titleId="new-meeting-title"
+          onClose={() => setShowNewModal(false)}
+          maxWidthClass="max-w-sm"
+        >
+          <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between">
+            <h1 id="new-meeting-title" className="text-sm font-semibold text-white">
+              New Meeting
+            </h1>
+            <button
+              type="button"
+              onClick={() => setShowNewModal(false)}
+              aria-label="Close new meeting dialog"
+              className="text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
           </div>
-        </div>
+          <form onSubmit={handleCreateAndStart} className="p-5 space-y-4">
+            <div className="space-y-1.5">
+              <label htmlFor="new-meeting-name" className="block text-xs font-medium text-slate-300">
+                Meeting Name
+              </label>
+              <input
+                id="new-meeting-name"
+                type="text"
+                autoFocus
+                value={newTitle}
+                onChange={(e) => setNewTitle(e.target.value)}
+                placeholder="e.g. Client Check-in"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#0f1117] border border-white/10 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-[#2d8cff]"
+              />
+            </div>
+
+            <label className="flex items-center gap-2.5 text-xs text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={newWaitingRoom}
+                onChange={(e) => setNewWaitingRoom(e.target.checked)}
+                className="accent-[#2d8cff]"
+              />
+              <span>Use Waiting Room (admit clients one by one)</span>
+            </label>
+
+            <button
+              type="submit"
+              disabled={creating}
+              className="w-full py-2.5 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] text-white text-sm font-semibold transition cursor-pointer"
+            >
+              {creating ? 'Starting…' : 'Start Meeting'}
+            </button>
+          </form>
+        </ModalDialog>
       )}
 
       {/* Join by ID Modal */}
       {showJoinModal && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-          <div className="w-full max-w-sm rounded-2xl bg-[#181b24] border border-white/10 shadow-2xl overflow-hidden">
-            <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-white">Join Meeting</h3>
-              <button
-                type="button"
-                onClick={() => setShowJoinModal(false)}
-                className="text-slate-400 hover:text-white cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-            <form onSubmit={handleJoinById} className="p-5 space-y-4">
-              <div className="space-y-1.5">
-                <label className="block text-xs font-medium text-slate-300">Meeting ID</label>
-                <input
-                  type="text"
-                  autoFocus
-                  required
-                  value={joinCode}
-                  onChange={(e) => setJoinCode(e.target.value)}
-                  placeholder="842-9104-372"
-                  className="w-full px-3.5 py-2.5 rounded-xl bg-[#0f1117] border border-white/10 font-mono text-sm text-white placeholder-slate-500 focus:outline-none focus:border-[#2d8cff]"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={joining}
-                className="w-full py-2.5 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] text-white text-sm font-semibold transition cursor-pointer"
-              >
-                {joining ? 'Joining…' : 'Join'}
-              </button>
-            </form>
+        <ModalDialog
+          titleId="join-meeting-title"
+          onClose={() => setShowJoinModal(false)}
+          maxWidthClass="max-w-sm"
+        >
+          <div className="px-5 py-4 border-b border-white/[0.07] flex items-center justify-between">
+            <h1 id="join-meeting-title" className="text-sm font-semibold text-white">
+              Join Meeting
+            </h1>
+            <button
+              type="button"
+              onClick={() => setShowJoinModal(false)}
+              aria-label="Close join meeting dialog"
+              className="text-slate-400 hover:text-white cursor-pointer"
+            >
+              <X className="w-4 h-4" aria-hidden="true" />
+            </button>
           </div>
-        </div>
+          <form onSubmit={handleJoinById} className="p-5 space-y-4">
+            <div className="space-y-1.5">
+              <label htmlFor="join-meeting-id" className="block text-xs font-medium text-slate-300">
+                Meeting ID
+              </label>
+              <input
+                id="join-meeting-id"
+                type="text"
+                autoFocus
+                required
+                value={joinCode}
+                onChange={(e) => setJoinCode(e.target.value)}
+                placeholder="842-9104-372"
+                className="w-full px-3.5 py-2.5 rounded-xl bg-[#0f1117] border border-white/10 font-mono text-sm text-white placeholder-slate-500 focus:outline-none focus:border-[#2d8cff]"
+              />
+            </div>
+            <button
+              type="submit"
+              disabled={joining}
+              className="w-full py-2.5 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] text-white text-sm font-semibold transition cursor-pointer"
+            >
+              {joining ? 'Joining…' : 'Join'}
+            </button>
+          </form>
+        </ModalDialog>
       )}
 
       {/* Manage Client Links Modal */}

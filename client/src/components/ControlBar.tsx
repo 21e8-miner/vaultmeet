@@ -1,5 +1,6 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
+  Captions,
   CircleDot,
   Hand,
   MessageSquare,
@@ -26,6 +27,8 @@ interface ControlBarProps {
   screenSharing: boolean;
   canScreenShare: boolean;
   isRecording: boolean;
+  captionsEnabled: boolean;
+  captionsSupported: boolean;
   handRaised: boolean;
   isHost: boolean;
   participantCount: number;
@@ -41,6 +44,7 @@ interface ControlBarProps {
   onToggleVideo: () => void;
   onToggleScreenShare: () => void;
   onToggleRecord: () => void;
+  onToggleCaptions: () => void;
   onToggleHand: () => void;
   onSendReaction: (emoji: string) => void;
   onToggleSidePanel: (panel: 'participants' | 'chat') => void;
@@ -60,6 +64,8 @@ export const ControlBar = React.memo(function ControlBar({
   screenSharing,
   canScreenShare,
   isRecording,
+  captionsEnabled,
+  captionsSupported,
   handRaised,
   isHost,
   participantCount,
@@ -75,6 +81,7 @@ export const ControlBar = React.memo(function ControlBar({
   onToggleVideo,
   onToggleScreenShare,
   onToggleRecord,
+  onToggleCaptions,
   onToggleHand,
   onSendReaction,
   onToggleSidePanel,
@@ -88,15 +95,38 @@ export const ControlBar = React.memo(function ControlBar({
   onEndForAll,
 }: ControlBarProps) {
   const [openMenu, setOpenMenu] = useState<'reactions' | 'more' | 'end' | null>(null);
-  const [showDevices, setShowDevices] = useState(false);
+  const footerRef = useRef<HTMLElement | null>(null);
 
   const toggleMenu = (menu: 'reactions' | 'more' | 'end') => {
     setOpenMenu((prev) => (prev === menu ? null : menu));
-    if (menu !== 'more') setShowDevices(false);
   };
 
+  // Outside-click & Escape light-dismiss for open toolbar menus
+  useEffect(() => {
+    if (!openMenu) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (footerRef.current && !footerRef.current.contains(e.target as Node)) {
+        setOpenMenu(null);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        setOpenMenu(null);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [openMenu]);
+
   return (
-    <footer className="relative h-[74px] px-4 sm:px-6 bg-[#141720] border-t border-white/[0.07] flex items-center justify-between gap-2 select-none z-30">
+    <footer
+      ref={footerRef}
+      className="relative h-[74px] px-4 sm:px-6 bg-[#141720] border-t border-white/[0.07] flex items-center justify-between gap-2 select-none z-30"
+    >
       {/* Left: Classic Zoom Mute & Video */}
       <div className="flex items-center gap-1 sm:gap-2">
         <button
@@ -108,7 +138,11 @@ export const ControlBar = React.memo(function ControlBar({
               : 'text-red-400 hover:bg-red-500/15'
           }`}
         >
-          {audioEnabled ? <Mic className="w-5 h-5" /> : <MicOff className="w-5 h-5" />}
+          {audioEnabled ? (
+            <Mic className="w-5 h-5" aria-hidden="true" />
+          ) : (
+            <MicOff className="w-5 h-5" aria-hidden="true" />
+          )}
           <span className="text-[11px] mt-1">{audioEnabled ? 'Mute' : 'Unmute'}</span>
         </button>
 
@@ -121,7 +155,11 @@ export const ControlBar = React.memo(function ControlBar({
               : 'text-red-400 hover:bg-red-500/15'
           }`}
         >
-          {videoEnabled ? <Video className="w-5 h-5" /> : <VideoOff className="w-5 h-5" />}
+          {videoEnabled ? (
+            <Video className="w-5 h-5" aria-hidden="true" />
+          ) : (
+            <VideoOff className="w-5 h-5" aria-hidden="true" />
+          )}
           <span className="text-[11px] mt-1">{videoEnabled ? 'Stop Video' : 'Start Video'}</span>
         </button>
       </div>
@@ -130,6 +168,7 @@ export const ControlBar = React.memo(function ControlBar({
       <div className="flex items-center gap-1 sm:gap-2">
         <button
           type="button"
+          aria-pressed={sidePanel === 'participants'}
           onClick={() => onToggleSidePanel('participants')}
           className={`flex flex-col items-center justify-center min-w-[64px] py-1.5 px-2.5 rounded-xl transition cursor-pointer ${
             sidePanel === 'participants'
@@ -138,7 +177,7 @@ export const ControlBar = React.memo(function ControlBar({
           }`}
         >
           <div className="relative">
-            <Users className="w-5 h-5" />
+            <Users className="w-5 h-5" aria-hidden="true" />
             <span className="absolute -top-1.5 -right-3 text-[10px] font-medium tabular-nums text-slate-300">
               {participantCount}
             </span>
@@ -151,6 +190,7 @@ export const ControlBar = React.memo(function ControlBar({
 
         <button
           type="button"
+          aria-pressed={sidePanel === 'chat'}
           onClick={() => onToggleSidePanel('chat')}
           className={`flex flex-col items-center justify-center min-w-[56px] py-1.5 px-2.5 rounded-xl transition cursor-pointer ${
             sidePanel === 'chat'
@@ -159,7 +199,7 @@ export const ControlBar = React.memo(function ControlBar({
           }`}
         >
           <div className="relative">
-            <MessageSquare className="w-5 h-5" />
+            <MessageSquare className="w-5 h-5" aria-hidden="true" />
             {unreadChatCount > 0 && sidePanel !== 'chat' && (
               <span className="absolute -top-1.5 -right-2.5 min-w-[16px] h-4 px-1 rounded-full bg-red-500 text-white text-[10px] font-bold flex items-center justify-center">
                 {unreadChatCount > 9 ? '9+' : unreadChatCount}
@@ -179,7 +219,11 @@ export const ControlBar = React.memo(function ControlBar({
               : 'text-emerald-400 hover:bg-white/[0.07]'
           }`}
         >
-          {screenSharing ? <MonitorOff className="w-5 h-5" /> : <MonitorUp className="w-5 h-5" />}
+          {screenSharing ? (
+            <MonitorOff className="w-5 h-5" aria-hidden="true" />
+          ) : (
+            <MonitorUp className="w-5 h-5" aria-hidden="true" />
+          )}
           <span className="text-[11px] mt-1">{screenSharing ? 'Stop Share' : 'Share Screen'}</span>
         </button>
 
@@ -192,6 +236,7 @@ export const ControlBar = React.memo(function ControlBar({
                   <button
                     key={emoji}
                     type="button"
+                    aria-label={`Send ${emoji} reaction`}
                     onClick={() => {
                       onSendReaction(emoji);
                       setOpenMenu(null);
@@ -214,7 +259,7 @@ export const ControlBar = React.memo(function ControlBar({
                     : 'bg-white/[0.07] hover:bg-white/[0.12] text-slate-200'
                 }`}
               >
-                <Hand className="w-3.5 h-3.5" />
+                <Hand className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>{handRaised ? 'Lower Hand' : 'Raise Hand'}</span>
               </button>
             </div>
@@ -222,6 +267,7 @@ export const ControlBar = React.memo(function ControlBar({
 
           <button
             type="button"
+            aria-expanded={openMenu === 'reactions'}
             onClick={() => toggleMenu('reactions')}
             className={`flex flex-col items-center justify-center min-w-[60px] py-1.5 px-2.5 rounded-xl transition cursor-pointer ${
               handRaised
@@ -229,12 +275,12 @@ export const ControlBar = React.memo(function ControlBar({
                 : 'text-slate-200 hover:bg-white/[0.07]'
             }`}
           >
-            <Smile className="w-5 h-5" />
+            <Smile className="w-5 h-5" aria-hidden="true" />
             <span className="text-[11px] mt-1">Reactions</span>
           </button>
         </div>
 
-        {/* More Menu (Invite, Record, Security, Devices) */}
+        {/* More Menu (Invite, Captions, Record, Security, Devices) */}
         <div className="relative">
           {openMenu === 'more' && (
             <div className="absolute bottom-16 right-0 w-64 p-2 rounded-2xl bg-[#1c202c] border border-white/10 shadow-2xl space-y-1 z-40 text-xs">
@@ -248,7 +294,7 @@ export const ControlBar = React.memo(function ControlBar({
                     }}
                     className="w-full px-3 py-2.5 rounded-xl hover:bg-white/[0.07] text-white flex items-center gap-2.5 cursor-pointer"
                   >
-                    <UserPlus className="w-4 h-4 text-[#2d8cff]" />
+                    <UserPlus className="w-4 h-4 text-[#2d8cff]" aria-hidden="true" />
                     <span>Invite Client</span>
                   </button>
                   <button
@@ -259,10 +305,32 @@ export const ControlBar = React.memo(function ControlBar({
                     }}
                     className="w-full px-3 py-2.5 rounded-xl hover:bg-white/[0.07] text-white flex items-center gap-2.5 cursor-pointer"
                   >
-                    <ShieldCheck className="w-4 h-4 text-emerald-400" />
+                    <ShieldCheck className="w-4 h-4 text-emerald-400" aria-hidden="true" />
                     <span>Meeting Security</span>
                   </button>
                 </>
+              )}
+
+              {captionsSupported && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    onToggleCaptions();
+                    setOpenMenu(null);
+                  }}
+                  className="w-full px-3 py-2.5 rounded-xl hover:bg-white/[0.07] text-white flex items-center justify-between gap-2.5 cursor-pointer"
+                >
+                  <span className="flex items-center gap-2.5">
+                    <Captions
+                      className={`w-4 h-4 ${captionsEnabled ? 'text-[#2d8cff]' : 'text-slate-300'}`}
+                      aria-hidden="true"
+                    />
+                    <span>{captionsEnabled ? 'Hide Live Captions' : 'Live Captions'}</span>
+                  </span>
+                  <span className="text-[10px] text-slate-400" aria-hidden="true">
+                    L
+                  </span>
+                </button>
               )}
 
               <button
@@ -274,80 +342,82 @@ export const ControlBar = React.memo(function ControlBar({
                 className="w-full px-3 py-2.5 rounded-xl hover:bg-white/[0.07] text-white flex items-center gap-2.5 cursor-pointer"
               >
                 {isRecording ? (
-                  <Square className="w-4 h-4 text-red-400 fill-red-400" />
+                  <Square className="w-4 h-4 text-red-400 fill-red-400" aria-hidden="true" />
                 ) : (
-                  <CircleDot className="w-4 h-4 text-slate-300" />
+                  <CircleDot className="w-4 h-4 text-slate-300" aria-hidden="true" />
                 )}
                 <span>{isRecording ? 'Stop Recording' : 'Record to Computer'}</span>
               </button>
 
-              <div className="border-t border-white/[0.08] my-1 pt-1">
-                <button
-                  type="button"
-                  onClick={() => setShowDevices((v) => !v)}
-                  className="w-full px-3 py-2 rounded-xl hover:bg-white/[0.07] text-slate-300 text-left cursor-pointer"
-                >
-                  {showDevices ? 'Hide Audio / Video Settings' : 'Audio & Video Settings'}
-                </button>
+              <details className="border-t border-white/[0.08] my-1 pt-1">
+                <summary className="list-none w-full px-3 py-2 rounded-xl hover:bg-white/[0.07] text-slate-300 text-left cursor-pointer select-none">
+                  Audio & Video Settings
+                </summary>
 
-                {showDevices && (
-                  <div className="px-2.5 py-2 space-y-2">
-                    <select
-                      value={selectedAudioId}
-                      onChange={(e) => onChangeAudioDevice(e.target.value)}
-                      className="w-full px-2 py-1.5 rounded-lg bg-[#0f1117] border border-white/10 text-white text-xs"
-                    >
-                      <option value="">Default Microphone</option>
-                      {devices.microphones.map((d, i) => (
-                        <option key={d.deviceId || i} value={d.deviceId}>
-                          {d.label || `Microphone ${i + 1}`}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      value={selectedVideoId}
-                      onChange={(e) => onChangeVideoDevice(e.target.value)}
-                      className="w-full px-2 py-1.5 rounded-lg bg-[#0f1117] border border-white/10 text-white text-xs"
-                    >
-                      <option value="">Default Camera</option>
-                      {devices.cameras.map((d, i) => (
-                        <option key={d.deviceId || i} value={d.deviceId}>
-                          {d.label || `Camera ${i + 1}`}
-                        </option>
-                      ))}
-                    </select>
-                    <select
-                      value={videoQuality}
-                      onChange={(e) => onChangeVideoQuality(e.target.value as VideoQualityPreset)}
-                      className="w-full px-2 py-1.5 rounded-lg bg-[#0f1117] border border-white/10 text-white text-xs"
-                    >
-                      <option value="auto">Quality: Auto (720p HD)</option>
-                      <option value="high">Quality: Full HD (1080p)</option>
-                      <option value="saver">Quality: Data Saver (360p)</option>
-                    </select>
-                    <label className="flex items-center justify-between text-slate-300 pt-1 cursor-pointer">
-                      <span>Mirror video</span>
-                      <input
-                        type="checkbox"
-                        checked={mirrorVideo}
-                        onChange={onToggleMirror}
-                        className="accent-[#2d8cff]"
-                      />
-                    </label>
-                  </div>
-                )}
-              </div>
+                <div className="px-2.5 py-2 space-y-2">
+                  <select
+                    aria-label="Select microphone"
+                    value={selectedAudioId}
+                    onChange={(e) => onChangeAudioDevice(e.target.value)}
+                    className="w-full px-2 py-1.5 rounded-lg bg-[#0f1117] border border-white/10 text-white text-xs"
+                  >
+                    <option value="">Default Microphone</option>
+                    {devices.microphones.map((d, i) => (
+                      <option key={d.deviceId || i} value={d.deviceId}>
+                        {d.label || `Microphone ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Select camera"
+                    value={selectedVideoId}
+                    onChange={(e) => onChangeVideoDevice(e.target.value)}
+                    className="w-full px-2 py-1.5 rounded-lg bg-[#0f1117] border border-white/10 text-white text-xs"
+                  >
+                    <option value="">Default Camera</option>
+                    {devices.cameras.map((d, i) => (
+                      <option key={d.deviceId || i} value={d.deviceId}>
+                        {d.label || `Camera ${i + 1}`}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Select video quality"
+                    value={videoQuality}
+                    onChange={(e) => onChangeVideoQuality(e.target.value as VideoQualityPreset)}
+                    className="w-full px-2 py-1.5 rounded-lg bg-[#0f1117] border border-white/10 text-white text-xs"
+                  >
+                    <option value="auto">Quality: Auto (720p HD)</option>
+                    <option value="high">Quality: Full HD (1080p)</option>
+                    <option value="saver">Quality: Data Saver (360p)</option>
+                  </select>
+                  <label className="flex items-center justify-between text-slate-300 pt-1 cursor-pointer">
+                    <span>Mirror video</span>
+                    <input
+                      type="checkbox"
+                      checked={mirrorVideo}
+                      onChange={onToggleMirror}
+                      className="accent-[#2d8cff]"
+                    />
+                  </label>
+                </div>
+              </details>
             </div>
           )}
 
           <button
             type="button"
+            aria-expanded={openMenu === 'more'}
             onClick={() => toggleMenu('more')}
             className={`flex flex-col items-center justify-center min-w-[54px] py-1.5 px-2.5 rounded-xl transition cursor-pointer ${
-              isRecording ? 'text-red-400' : 'text-slate-200 hover:bg-white/[0.07]'
+              isRecording
+                ? 'text-red-400'
+                : captionsEnabled
+                  ? 'text-[#2d8cff]'
+                  : 'text-slate-200 hover:bg-white/[0.07]'
             }`}
           >
-            <MoreHorizontal className="w-5 h-5" />
+            <MoreHorizontal className="w-5 h-5" aria-hidden="true" />
             <span className="text-[11px] mt-1">More</span>
           </button>
         </div>
@@ -376,6 +446,7 @@ export const ControlBar = React.memo(function ControlBar({
 
         <button
           type="button"
+          aria-expanded={isHost ? openMenu === 'end' : undefined}
           onClick={() => (isHost ? toggleMenu('end') : onLeave())}
           className="px-4 py-2 rounded-xl bg-red-600 hover:bg-red-500 text-white text-xs sm:text-sm font-semibold transition cursor-pointer"
         >

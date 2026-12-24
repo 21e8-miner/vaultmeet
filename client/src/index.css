@@ -89,6 +89,25 @@
   animation: speakingPulse 1.4s ease-in-out infinite;
 }
 
+/* Native modal <dialog> scroll containment & backdrop (never set unconditional display on dialog) */
+dialog:modal {
+  overscroll-behavior: contain;
+  margin: auto;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  max-width: min(28rem, calc(100vw - 2rem));
+  width: 100%;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background-color: rgba(0, 0, 0, 0.7);
+  backdrop-filter: blur(4px);
+}
+
 /* Subtle studio mesh background for auth & lobby */
 .studio-backdrop {
   background-color: #0b0d12;

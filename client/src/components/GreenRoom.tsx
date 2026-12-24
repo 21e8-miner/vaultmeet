@@ -14,6 +14,7 @@ import {
   createAudioLevelMonitor,
   enumerateMediaDevices,
   stopMediaStream,
+  subscribeDeviceChanges,
 } from '../lib/media';
 import type { MediaDevicesSnapshot, PreJoinConfig, RoomSummary } from '../types';
 
@@ -125,6 +126,10 @@ export function GreenRoom({ room, isHost, onBack, onJoin }: GreenRoomProps) {
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [audioDeviceId, videoDeviceId]);
+
+  useEffect(() => {
+    return subscribeDeviceChanges(setDevices);
+  }, []);
 
   useEffect(() => {
     return () => {

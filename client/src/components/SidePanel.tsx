@@ -37,6 +37,37 @@ function formatTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+const URL_SPLIT_REGEX = /(https?:\/\/[^\s<>"']+)/gi;
+
+/**
+ * Safely renders clickable https:// and http:// links inside chat messages without innerHTML.
+ */
+function renderChatTextWithLinks(text: string): React.ReactNode {
+  const parts = text.split(URL_SPLIT_REGEX);
+  if (parts.length === 1) return text;
+  return parts.map((part, idx) => {
+    if (/^https?:\/\//i.test(part)) {
+      const cleanMatch = part.match(/^(https?:\/\/.*?)([.,!?;:)]*)$/i);
+      const href = cleanMatch ? cleanMatch[1] : part;
+      const trailing = cleanMatch ? cleanMatch[2] : '';
+      return (
+        <React.Fragment key={idx}>
+          <a
+            href={href}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline underline-offset-2 font-medium hover:opacity-85 break-all"
+          >
+            {href}
+          </a>
+          {trailing}
+        </React.Fragment>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
 export const SidePanel = React.memo(function SidePanel({
   activeTab,
   onClose,
@@ -82,7 +113,6 @@ export const SidePanel = React.memo(function SidePanel({
 
   return (
     <aside className="w-80 shrink-0 h-full bg-[#181b24] border-l border-white/[0.07] flex flex-col">
-      {/* Simple Zoom Panel Header */}
       <div className="px-4 h-12 border-b border-white/[0.07] flex items-center justify-between">
         <h2 className="text-sm font-semibold text-white">
           {activeTab === 'participants' ? `Participants (${participants.length})` : 'Chat'}
@@ -90,9 +120,10 @@ export const SidePanel = React.memo(function SidePanel({
         <button
           type="button"
           onClick={onClose}
+          aria-label="Close side panel"
           className="p-1 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
         >
-          <X className="w-4 h-4" />
+          <X className="w-4 h-4" aria-hidden="true" />
         </button>
       </div>
 
@@ -140,11 +171,11 @@ export const SidePanel = React.memo(function SidePanel({
             </div>
           )}
 
-          <div className="flex-1 overflow-y-auto p-3 space-y-1">
+          <ul className="flex-1 overflow-y-auto p-3 space-y-1">
             {participants.map((p) => {
               const isSelf = p.peerId === selfPeerId;
               return (
-                <div
+                <li
                   key={p.peerId}
                   className="px-2.5 py-2 rounded-xl hover:bg-white/[0.04] flex items-center justify-between gap-2 text-xs"
                 >
@@ -160,16 +191,18 @@ export const SidePanel = React.memo(function SidePanel({
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {p.handRaised && <Hand className="w-3.5 h-3.5 text-amber-400" />}
+                    {p.handRaised && (
+                      <Hand className="w-3.5 h-3.5 text-amber-400" aria-label="Hand raised" />
+                    )}
                     {p.audioEnabled ? (
-                      <Mic className="w-3.5 h-3.5 text-slate-400" />
+                      <Mic className="w-3.5 h-3.5 text-slate-400" aria-label="Unmuted" />
                     ) : (
-                      <MicOff className="w-3.5 h-3.5 text-red-400" />
+                      <MicOff className="w-3.5 h-3.5 text-red-400" aria-label="Muted" />
                     )}
                     {p.videoEnabled ? (
-                      <Video className="w-3.5 h-3.5 text-slate-400" />
+                      <Video className="w-3.5 h-3.5 text-slate-400" aria-label="Video on" />
                     ) : (
-                      <VideoOff className="w-3.5 h-3.5 text-slate-500" />
+                      <VideoOff className="w-3.5 h-3.5 text-slate-500" aria-label="Video off" />
                     )}
 
                     {isHost && !isSelf && !p.isHost && (
@@ -178,27 +211,29 @@ export const SidePanel = React.memo(function SidePanel({
                           <button
                             type="button"
                             onClick={() => onMutePeer(p.peerId)}
+                            aria-label={`Mute ${p.name}`}
                             title="Mute"
                             className="p-1 text-slate-400 hover:text-amber-300 cursor-pointer"
                           >
-                            <VolumeX className="w-3.5 h-3.5" />
+                            <VolumeX className="w-3.5 h-3.5" aria-hidden="true" />
                           </button>
                         )}
                         <button
                           type="button"
                           onClick={() => onRemovePeer(p.peerId)}
+                          aria-label={`Remove ${p.name}`}
                           title="Remove"
                           className="p-1 text-slate-400 hover:text-red-400 cursor-pointer"
                         >
-                          <UserX className="w-3.5 h-3.5" />
+                          <UserX className="w-3.5 h-3.5" aria-hidden="true" />
                         </button>
                       </>
                     )}
                   </div>
-                </div>
+                </li>
               );
             })}
-          </div>
+          </ul>
 
           {isHost && (
             <div className="p-3 border-t border-white/[0.07] flex items-center gap-2">
@@ -207,7 +242,7 @@ export const SidePanel = React.memo(function SidePanel({
                 onClick={onOpenAccessCodes}
                 className="flex-1 py-2 px-3 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] text-white text-xs font-medium flex items-center justify-center gap-1.5 cursor-pointer"
               >
-                <UserPlus className="w-3.5 h-3.5" />
+                <UserPlus className="w-3.5 h-3.5" aria-hidden="true" />
                 <span>Invite</span>
               </button>
               <button
@@ -228,7 +263,7 @@ export const SidePanel = React.memo(function SidePanel({
           <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
             {messages.length === 0 ? (
               <div className="h-full flex items-center justify-center text-xs text-slate-500 text-center px-6">
-                Messages sent here are visible to people in this meeting.
+                Messages and links sent here are visible to people in this meeting.
               </div>
             ) : (
               messages.map((m) => {
@@ -258,7 +293,7 @@ export const SidePanel = React.memo(function SidePanel({
                             : 'bg-[#242938] text-slate-100'
                       }`}
                     >
-                      {m.text}
+                      {renderChatTextWithLinks(m.text)}
                     </div>
                   </div>
                 );
@@ -273,6 +308,7 @@ export const SidePanel = React.memo(function SidePanel({
           >
             {participants.length > 1 && (
               <select
+                aria-label="Message recipient"
                 value={recipientPeerId}
                 onChange={(e) => setRecipientPeerId(e.target.value)}
                 disabled={!canChat}
@@ -293,17 +329,19 @@ export const SidePanel = React.memo(function SidePanel({
               <div className="flex items-center gap-2">
                 <input
                   type="text"
+                  aria-label="Chat message"
                   value={chatText}
                   onChange={(e) => setChatText(e.target.value)}
-                  placeholder="Type message here…"
+                  placeholder="Type message or paste link…"
                   className="flex-1 px-3 py-2 rounded-xl bg-[#0f1117] border border-white/10 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-[#2d8cff]"
                 />
                 <button
                   type="submit"
+                  aria-label="Send message"
                   disabled={!chatText.trim()}
                   className="p-2 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] disabled:opacity-40 text-white cursor-pointer"
                 >
-                  <Send className="w-4 h-4" />
+                  <Send className="w-4 h-4" aria-hidden="true" />
                 </button>
               </div>
             ) : (

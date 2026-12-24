@@ -25,6 +25,59 @@ export async function enumerateMediaDevices(): Promise<MediaDevicesSnapshot> {
   }
 }
 
+/**
+ * Listens for USB / Bluetooth headset & camera hot-plugging and pushes updated device snapshots.
+ */
+export function subscribeDeviceChanges(
+  onChange: (snapshot: MediaDevicesSnapshot) => void
+): () => void {
+  if (!navigator.mediaDevices?.addEventListener) return () => {};
+  const handler = () => {
+    enumerateMediaDevices().then(onChange);
+  };
+  navigator.mediaDevices.addEventListener('devicechange', handler);
+  return () => {
+    navigator.mediaDevices.removeEventListener('devicechange', handler);
+  };
+}
+
+/**
+ * Keeps laptop, tablet, and phone screens awake during an active video call,
+ * automatically re-acquiring the lock whenever the tab returns to foreground.
+ */
+export function acquireScreenWakeLock(): () => void {
+  if (typeof navigator === 'undefined' || !('wakeLock' in navigator)) {
+    return () => {};
+  }
+  let sentinel: WakeLockSentinel | null = null;
+  let disposed = false;
+
+  const requestLock = async () => {
+    if (disposed || document.visibilityState !== 'visible') return;
+    try {
+      sentinel = await navigator.wakeLock.request('screen');
+    } catch {
+      // Battery saver or browser policy declined wake lock
+    }
+  };
+
+  const onVisibility = () => {
+    if (!disposed && document.visibilityState === 'visible') {
+      requestLock();
+    }
+  };
+
+  requestLock();
+  document.addEventListener('visibilitychange', onVisibility);
+
+  return () => {
+    disposed = true;
+    document.removeEventListener('visibilitychange', onVisibility);
+    sentinel?.release().catch(() => {});
+    sentinel = null;
+  };
+}
+
 export interface AcquireMediaResult {
   stream: MediaStream | null;
   hasAudio: boolean;

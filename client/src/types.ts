@@ -105,6 +105,14 @@ export interface FloatingReaction {
   leftPercent: number;
 }
 
+export interface LiveCaptionLine {
+  peerId: string;
+  senderName: string;
+  text: string;
+  isFinal: boolean;
+  updatedAt: number;
+}
+
 export interface MediaDevicesSnapshot {
   cameras: MediaDeviceInfo[];
   microphones: MediaDeviceInfo[];

@@ -1,7 +1,8 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Check, ChevronDown, ChevronUp, Link2, X } from 'lucide-react';
+import React, { useCallback, useEffect, useId, useState } from 'react';
+import { Check, ChevronDown, Link2, X } from 'lucide-react';
 import { api } from '../lib/api';
 import type { AccessCodeRecord, RoomSummary } from '../types';
+import { ModalDialog } from './ModalDialog';
 
 interface OneTimeCodeModalProps {
   room: RoomSummary;
@@ -10,13 +11,13 @@ interface OneTimeCodeModalProps {
 }
 
 export function OneTimeCodeModal({ room, onClose, onCodeCreated }: OneTimeCodeModalProps) {
+  const titleId = useId();
   const [codes, setCodes] = useState<AccessCodeRecord[]>([]);
   const [loading, setLoading] = useState(true);
   const [label, setLabel] = useState('');
   const [ttlMinutes, setTtlMinutes] = useState(1440);
   const [reusable, setReusable] = useState(false);
   const [bypassWaitingRoom, setBypassWaitingRoom] = useState(false);
-  const [showOptions, setShowOptions] = useState(false);
 
   const [creating, setCreating] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -90,19 +91,22 @@ export function OneTimeCodeModal({ room, onClose, onCodeCreated }: OneTimeCodeMo
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-4 bg-black/70 backdrop-blur-sm">
-      <div className="w-full max-w-md max-h-[88vh] flex flex-col rounded-2xl bg-[#181b24] border border-white/10 shadow-2xl overflow-hidden">
+    <ModalDialog titleId={titleId} onClose={onClose} maxWidthClass="max-w-md">
+      <div className="max-h-[88vh] flex flex-col">
         <div className="px-5 py-4 border-b border-white/[0.08] flex items-center justify-between">
           <div>
-            <h3 className="text-base font-semibold text-white">Send Client Link</h3>
+            <h1 id={titleId} className="text-base font-semibold text-white">
+              Send Client Link
+            </h1>
             <p className="text-xs text-slate-400">{room.title}</p>
           </div>
           <button
             type="button"
             onClick={onClose}
+            aria-label="Close invite dialog"
             className="p-1.5 rounded-lg text-slate-400 hover:text-white hover:bg-white/10 cursor-pointer"
           >
-            <X className="w-4 h-4" />
+            <X className="w-4 h-4" aria-hidden="true" />
           </button>
         </div>
 
@@ -113,7 +117,6 @@ export function OneTimeCodeModal({ room, onClose, onCodeCreated }: OneTimeCodeMo
             </div>
           )}
 
-          {/* Freshly Created Client Link */}
           {freshLink && (
             <div className="p-4 rounded-xl bg-emerald-500/10 border border-emerald-500/30 space-y-3">
               <div className="text-xs font-medium text-emerald-300">
@@ -127,37 +130,42 @@ export function OneTimeCodeModal({ room, onClose, onCodeCreated }: OneTimeCodeMo
                 onClick={copyLink}
                 className="w-full py-2.5 px-3 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
               >
-                {copied ? <Check className="w-3.5 h-3.5" /> : <Link2 className="w-3.5 h-3.5" />}
+                {copied ? (
+                  <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                ) : (
+                  <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                )}
                 <span>{copied ? 'Copied to Clipboard!' : 'Copy Client Link'}</span>
               </button>
             </div>
           )}
 
-          {/* 1-Click Generator */}
           <form onSubmit={handleGenerate} className="space-y-3">
             <button
               type="submit"
               disabled={creating}
               className="w-full py-2.5 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] disabled:opacity-50 text-white text-sm font-semibold flex items-center justify-center gap-2 transition cursor-pointer"
             >
-              <Link2 className="w-4 h-4" />
+              <Link2 className="w-4 h-4" aria-hidden="true" />
               <span>{creating ? 'Creating Link…' : 'Create & Copy Private Link'}</span>
             </button>
 
-            <button
-              type="button"
-              onClick={() => setShowOptions((v) => !v)}
-              className="text-xs text-slate-400 hover:text-slate-200 flex items-center gap-1 cursor-pointer"
-            >
-              {showOptions ? <ChevronUp className="w-3.5 h-3.5" /> : <ChevronDown className="w-3.5 h-3.5" />}
-              <span>Link options</span>
-            </button>
+            <details className="group">
+              <summary className="list-none text-xs text-slate-400 hover:text-slate-200 inline-flex items-center gap-1 cursor-pointer select-none">
+                <ChevronDown
+                  className="w-3.5 h-3.5 transition-transform group-open:rotate-180"
+                  aria-hidden="true"
+                />
+                <span>Link options</span>
+              </summary>
 
-            {showOptions && (
-              <div className="p-3.5 rounded-xl bg-[#0f1117] border border-white/[0.07] space-y-3 text-xs">
+              <div className="mt-2.5 p-3.5 rounded-xl bg-[#0f1117] border border-white/[0.07] space-y-3 text-xs">
                 <div>
-                  <label className="block text-slate-400 mb-1">Client name (optional)</label>
+                  <label htmlFor="invite-client-label" className="block text-slate-400 mb-1">
+                    Client name (optional)
+                  </label>
                   <input
+                    id="invite-client-label"
                     type="text"
                     value={label}
                     onChange={(e) => setLabel(e.target.value)}
@@ -166,8 +174,11 @@ export function OneTimeCodeModal({ room, onClose, onCodeCreated }: OneTimeCodeMo
                   />
                 </div>
                 <div className="flex items-center justify-between gap-2">
-                  <span className="text-slate-400">Expires after</span>
+                  <label htmlFor="invite-ttl" className="text-slate-400">
+                    Expires after
+                  </label>
                   <select
+                    id="invite-ttl"
                     value={ttlMinutes}
                     onChange={(e) => setTtlMinutes(Number(e.target.value))}
                     className="px-2.5 py-1.5 rounded-lg bg-[#181b24] border border-white/10 text-white"
@@ -197,10 +208,9 @@ export function OneTimeCodeModal({ room, onClose, onCodeCreated }: OneTimeCodeMo
                   <span>Skip waiting room (join directly)</span>
                 </label>
               </div>
-            )}
+            </details>
           </form>
 
-          {/* Existing Links */}
           {!loading && codes.length > 0 && (
             <div className="pt-2 border-t border-white/[0.08] space-y-2">
               <div className="text-xs font-medium text-slate-400">Sent Links</div>
@@ -250,6 +260,6 @@ export function OneTimeCodeModal({ room, onClose, onCodeCreated }: OneTimeCodeMo
           )}
         </div>
       </div>
-    </div>
+    </ModalDialog>
   );
 }

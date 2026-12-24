@@ -144,9 +144,13 @@ export function AuthPortal({ onAuthenticatedRoom }: AuthPortalProps) {
             {mode === 'signin' && (
               <form onSubmit={handleSignIn} className="space-y-4">
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-300">Email</label>
+                  <label htmlFor="signin-email" className="block text-xs font-medium text-slate-300">
+                    Email
+                  </label>
                   <input
+                    id="signin-email"
                     type="email"
+                    inputMode="email"
                     required
                     autoComplete="email"
                     value={email}
@@ -157,9 +161,12 @@ export function AuthPortal({ onAuthenticatedRoom }: AuthPortalProps) {
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-300">Password</label>
+                  <label htmlFor="signin-password" className="block text-xs font-medium text-slate-300">
+                    Password
+                  </label>
                   <div className="relative">
                     <input
+                      id="signin-password"
                       type={showPassword ? 'text' : 'password'}
                       required
                       autoComplete="current-password"
@@ -174,7 +181,11 @@ export function AuthPortal({ onAuthenticatedRoom }: AuthPortalProps) {
                       aria-label="Toggle password visibility"
                       className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-200 cursor-pointer"
                     >
-                      {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                      {showPassword ? (
+                        <EyeOff className="w-4 h-4" aria-hidden="true" />
+                      ) : (
+                        <Eye className="w-4 h-4" aria-hidden="true" />
+                      )}
                     </button>
                   </div>
                 </div>
@@ -207,10 +218,11 @@ export function AuthPortal({ onAuthenticatedRoom }: AuthPortalProps) {
             {mode === 'join' && (
               <form onSubmit={handleJoinWithLink} className="space-y-4">
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-300">
+                  <label htmlFor="join-invite-code" className="block text-xs font-medium text-slate-300">
                     Invite Link or Code
                   </label>
                   <input
+                    id="join-invite-code"
                     type="text"
                     required
                     value={inviteInput}
@@ -221,9 +233,13 @@ export function AuthPortal({ onAuthenticatedRoom }: AuthPortalProps) {
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-300">Your Name</label>
+                  <label htmlFor="join-guest-name" className="block text-xs font-medium text-slate-300">
+                    Your Name
+                  </label>
                   <input
+                    id="join-guest-name"
                     type="text"
+                    autoComplete="name"
                     required
                     minLength={2}
                     maxLength={60}
@@ -252,9 +268,13 @@ export function AuthPortal({ onAuthenticatedRoom }: AuthPortalProps) {
             {mode === 'signup' && (
               <form onSubmit={handleSignUp} className="space-y-3.5">
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-300">Full Name</label>
+                  <label htmlFor="signup-name" className="block text-xs font-medium text-slate-300">
+                    Full Name
+                  </label>
                   <input
+                    id="signup-name"
                     type="text"
+                    autoComplete="name"
                     required
                     minLength={2}
                     value={fullName}
@@ -265,9 +285,14 @@ export function AuthPortal({ onAuthenticatedRoom }: AuthPortalProps) {
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-300">Email</label>
+                  <label htmlFor="signup-email" className="block text-xs font-medium text-slate-300">
+                    Email
+                  </label>
                   <input
+                    id="signup-email"
                     type="email"
+                    inputMode="email"
+                    autoComplete="email"
                     required
                     value={email}
                     onChange={(e) => setEmail(e.target.value)}
@@ -277,9 +302,13 @@ export function AuthPortal({ onAuthenticatedRoom }: AuthPortalProps) {
                 </div>
 
                 <div className="space-y-1.5">
-                  <label className="block text-xs font-medium text-slate-300">Password</label>
+                  <label htmlFor="signup-password" className="block text-xs font-medium text-slate-300">
+                    Password
+                  </label>
                   <input
+                    id="signup-password"
                     type="password"
+                    autoComplete="new-password"
                     required
                     minLength={8}
                     value={password}

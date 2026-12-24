@@ -218,7 +218,13 @@ export function createAuthRouter() {
         .status(410)
         .json({ valid: false, error: 'This meeting link was canceled by the host.' });
     }
-    if (!codeRecord.reusable && codeRecord.redeemedAt) {
+    const isSameRedeemerSession = Boolean(
+      req.session &&
+        codeRecord.redeemedBySessionId &&
+        req.session.id === codeRecord.redeemedBySessionId &&
+        req.session.allowedRoomId === codeRecord.roomId
+    );
+    if (!codeRecord.reusable && codeRecord.redeemedAt && !isSameRedeemerSession) {
       return res.status(410).json({
         valid: false,
         error: 'This private meeting link has already been used. Ask your host for a new link.',
@@ -245,7 +251,11 @@ export function createAuthRouter() {
     return res.json({
       valid: true,
       code: canonicalCode,
-      suggestedName: codeRecord.hasCustomLabel ? codeRecord.label : '',
+      suggestedName: isSameRedeemerSession
+        ? req.session.displayName
+        : codeRecord.hasCustomLabel
+          ? codeRecord.label
+          : '',
       bypassWaitingRoom: Boolean(codeRecord.bypassWaitingRoom),
       iceServers: config.iceServers,
       room: {
@@ -286,7 +296,13 @@ export function createAuthRouter() {
     if (codeRecord.revokedAt) {
       return res.status(401).json({ error: 'This meeting link was canceled by the host.' });
     }
-    if (!codeRecord.reusable && codeRecord.redeemedAt) {
+    const isSameRedeemerSession = Boolean(
+      req.session &&
+        codeRecord.redeemedBySessionId &&
+        req.session.id === codeRecord.redeemedBySessionId &&
+        req.session.allowedRoomId === codeRecord.roomId
+    );
+    if (!codeRecord.reusable && codeRecord.redeemedAt && !isSameRedeemerSession) {
       return res.status(401).json({
         error: 'This private meeting link has already been used. Ask your host for a new link.',
       });
@@ -314,8 +330,6 @@ export function createAuthRouter() {
           ? codeRecord.label
           : 'Guest';
 
-    store.markAccessCodeRedeemed(codeRecord.id, displayName);
-
     if (req.session) {
       store.deleteSessionById(req.session.id);
     }
@@ -330,6 +344,13 @@ export function createAuthRouter() {
       bypassWaitingRoom: codeRecord.bypassWaitingRoom,
       ttlMs: config.otcSessionTtlMs,
     });
+
+    if (!isSameRedeemerSession) {
+      store.markAccessCodeRedeemed(codeRecord.id, displayName, session.id);
+    } else {
+      codeRecord.redeemedBySessionId = session.id;
+      store.save();
+    }
 
     otcLimiter.reset(ip);
     setSessionCookie(res, req, rawToken, config.otcSessionTtlMs);
