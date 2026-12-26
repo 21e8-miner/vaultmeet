@@ -64,7 +64,6 @@ export interface AuditLogEntry {
 export interface Participant {
   peerId: string;
   name: string;
-  email: string | null;
   role: UserRole;
   isHost: boolean;
   authMethod: AuthMethod;
@@ -72,6 +71,7 @@ export interface Participant {
   videoEnabled: boolean;
   screenSharing: boolean;
   handRaised: boolean;
+  recording?: boolean;
   joinedAt: number;
 }
 

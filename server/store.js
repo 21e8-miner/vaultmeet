@@ -6,9 +6,18 @@ import {
   generateRoomCode,
   generateSessionToken,
   hashPassword,
+  hashPasswordSync,
   maskAccessCode,
   sha256,
+  validateEmail,
+  validatePasswordStrength,
 } from './security.js';
+
+// The accounts seeded in demo mode. Their passwords are published in the README.
+export const DEMO_ACCOUNT_EMAILS = new Set(['host@vaultmeet.local', 'client@vaultmeet.local']);
+
+// Finished invite links (used, canceled or expired) are dropped after this long.
+const SPENT_CODE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 
 const EMPTY_DB = {
   users: [],
@@ -34,27 +43,47 @@ class Store {
     this.saveTimer = null;
     this.saveInFlight = Promise.resolve();
     this.dirty = false;
+    this.sessionEndListeners = new Set();
 
     this.load();
     this.rebuildIndexes();
     this.seedDemoIfNeeded();
-    this.purgeExpiredSessions();
-    setInterval(() => this.purgeExpiredSessions(), 5 * 60 * 1000).unref();
+    this.lockDemoAccountsIfNeeded();
+    this.bootstrapHostIfConfigured();
+    this.purgeExpired();
+    setInterval(() => this.purgeExpired(), 5 * 60 * 1000).unref();
+  }
 
-    // Flush pending writes cleanly on process exit
-    const flushOnExit = () => {
-      if (this.dirty) {
-        this.saveSync();
+  /**
+   * Writes anything still pending. Called by the server on shutdown. Waits for
+   * a background write already under way first, so the two never overlap and
+   * the final file is always the newest state.
+   */
+  async close() {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    await this.saveInFlight;
+    if (this.dirty) {
+      this.saveSync();
+    }
+  }
+
+  /** Subscribe to sessions ending (sign-out, replacement, expiry). Returns an unsubscribe function. */
+  onSessionEnded(listener) {
+    this.sessionEndListeners.add(listener);
+    return () => this.sessionEndListeners.delete(listener);
+  }
+
+  emitSessionEnded(session) {
+    for (const listener of this.sessionEndListeners) {
+      try {
+        listener(session);
+      } catch (err) {
+        console.error('[VaultMeet] Session-end listener failed:', err.message);
       }
-    };
-    process.on('SIGINT', () => {
-      flushOnExit();
-      process.exit(0);
-    });
-    process.on('SIGTERM', () => {
-      flushOnExit();
-      process.exit(0);
-    });
+    }
   }
 
   load() {
@@ -71,7 +100,19 @@ class Store {
         };
       }
     } catch (err) {
-      console.error('[VaultMeet] Failed to load database file, starting fresh:', err.message);
+      // Keep the unreadable file: the next save would otherwise overwrite it
+      // and take every account, room and invite link with it.
+      let keptAs = null;
+      try {
+        keptAs = `${config.dataFile}.corrupt-${Date.now()}`;
+        fs.renameSync(config.dataFile, keptAs);
+      } catch {
+        keptAs = null;
+      }
+      console.error(
+        `[VaultMeet] Could not read the database file (${err.message}). Starting with an empty one.` +
+          (keptAs ? ` The unreadable file was kept as ${keptAs}.` : '')
+      );
       this.data = structuredClone(EMPTY_DB);
     }
   }
@@ -113,7 +154,8 @@ class Store {
     }
     this.dirty = false;
     fs.mkdirSync(config.dataDir, { recursive: true });
-    const tmpFile = `${config.dataFile}.${process.pid}.tmp`;
+    // A different temp name from the async writer's, so they can never share a file.
+    const tmpFile = `${config.dataFile}.${process.pid}.sync.tmp`;
     fs.writeFileSync(tmpFile, JSON.stringify(this.data), 'utf8');
     fs.renameSync(tmpFile, config.dataFile);
   }
@@ -150,7 +192,7 @@ class Store {
       email: 'host@vaultmeet.local',
       name: 'Alex Rivera',
       role: 'host',
-      passwordHash: hashPassword('HostSecure!2026'),
+      passwordHash: hashPasswordSync('HostSecure!2026'),
       createdAt: now,
     };
     const clientUser = {
@@ -158,7 +200,7 @@ class Store {
       email: 'client@vaultmeet.local',
       name: 'Jordan Taylor',
       role: 'client',
-      passwordHash: hashPassword('ClientSecure!2026'),
+      passwordHash: hashPasswordSync('ClientSecure!2026'),
       createdAt: now,
     };
 
@@ -183,12 +225,75 @@ class Store {
       roomId: sampleRoom.id,
       roomCode: sampleRoom.code,
       event: 'room.created',
+      actorUserId: hostUser.id,
       actorName: hostUser.name,
       actorRole: 'host',
       authMethod: 'account',
       detail: 'Provisioned default secure meeting room',
     });
     this.saveSync();
+  }
+
+  /**
+   * A database that was ever started in demo mode still holds the demo
+   * accounts. With demo mode off they cannot sign in (see the login route), and
+   * any sessions they left behind are ended here.
+   */
+  lockDemoAccountsIfNeeded() {
+    if (config.demoMode) return;
+    const demoUsers = this.data.users.filter((u) => DEMO_ACCOUNT_EMAILS.has(u.email));
+    if (demoUsers.length === 0) return;
+    const demoIds = new Set(demoUsers.map((u) => u.id));
+    const before = this.data.sessions.length;
+    this.data.sessions = this.data.sessions.filter((s) => !demoIds.has(s.userId));
+    if (this.data.sessions.length !== before) {
+      this.rebuildIndexes();
+      this.saveSync();
+    }
+    console.warn(
+      `[VaultMeet] This database contains demo accounts (${demoUsers.map((u) => u.email).join(', ')}). ` +
+        'Demo mode is off, so they cannot sign in. Their rooms are kept.'
+    );
+  }
+
+  /**
+   * Creates the first host account from BOOTSTRAP_HOST_EMAIL / BOOTSTRAP_HOST_PASSWORD,
+   * for deployments where self-service sign-up is closed. An existing account
+   * with that email is left untouched.
+   */
+  bootstrapHostIfConfigured() {
+    const { email: rawEmail, password, name } = config.bootstrapHost;
+    if (!rawEmail && !password) return;
+    const email = validateEmail(rawEmail);
+    if (!email) {
+      throw new Error('BOOTSTRAP_HOST_EMAIL is not a valid email address.');
+    }
+    if (this.usersByEmail.has(email)) return;
+    const pwdError = validatePasswordStrength(password);
+    if (pwdError) {
+      throw new Error(`BOOTSTRAP_HOST_PASSWORD was rejected: ${pwdError}`);
+    }
+    const user = {
+      id: generateId('usr'),
+      email,
+      name: (name || '').trim() || email.split('@')[0],
+      role: 'host',
+      passwordHash: hashPasswordSync(password),
+      createdAt: Date.now(),
+    };
+    this.data.users.push(user);
+    this.usersById.set(user.id, user);
+    this.usersByEmail.set(user.email, user);
+    this.addAudit({
+      event: 'auth.registered',
+      actorUserId: user.id,
+      actorName: user.name,
+      actorRole: 'host',
+      authMethod: 'account',
+      detail: 'Host account created from server configuration',
+    });
+    this.saveSync();
+    console.log(`[VaultMeet] Created host account for ${email} from BOOTSTRAP_HOST_* settings.`);
   }
 
   // ---- Users (O(1)) ----
@@ -201,13 +306,17 @@ class Store {
     return this.usersById.get(id) || null;
   }
 
-  createUser({ email, name, role, password }) {
+  async createUser({ email, name, role, password }) {
+    const normalizedEmail = email.trim().toLowerCase();
+    const passwordHash = await hashPassword(password);
+    // Hashing is asynchronous, so two sign-ups for one address can overlap.
+    if (this.usersByEmail.has(normalizedEmail)) return null;
     const user = {
       id: generateId('usr'),
-      email: email.trim().toLowerCase(),
+      email: normalizedEmail,
       name,
       role: role === 'host' ? 'host' : 'client',
-      passwordHash: hashPassword(password),
+      passwordHash,
       createdAt: Date.now(),
     };
     this.data.users.push(user);
@@ -226,6 +335,7 @@ class Store {
     email = null,
     allowedRoomId = null,
     bypassWaitingRoom = false,
+    inviteCodeId = null,
     ttlMs = config.accountSessionTtlMs,
   }) {
     const rawToken = generateSessionToken();
@@ -240,6 +350,7 @@ class Store {
       email,
       allowedRoomId,
       bypassWaitingRoom: Boolean(bypassWaitingRoom),
+      inviteCodeId,
       createdAt: now,
       expiresAt: now + ttlMs,
     };
@@ -262,6 +373,12 @@ class Store {
     return session;
   }
 
+  /** True while the session exists and has not expired. */
+  isSessionActive(sessionId) {
+    const session = this.sessionsById.get(sessionId);
+    return Boolean(session && session.expiresAt > Date.now());
+  }
+
   deleteSessionById(sessionId) {
     const session = this.sessionsById.get(sessionId);
     if (!session) return;
@@ -269,21 +386,41 @@ class Store {
     this.sessionsByTokenHash.delete(session.tokenHash);
     this.data.sessions = this.data.sessions.filter((s) => s.id !== sessionId);
     this.save();
+    this.emitSessionEnded(session);
   }
 
-  purgeExpiredSessions() {
+  purgeExpired() {
     const now = Date.now();
     let removed = false;
+    const ended = [];
     this.data.sessions = this.data.sessions.filter((s) => {
       if (s.expiresAt <= now) {
         this.sessionsById.delete(s.id);
         this.sessionsByTokenHash.delete(s.tokenHash);
+        ended.push(s);
         removed = true;
         return false;
       }
       return true;
     });
+
+    // Every "Copy Client Link" click adds a record; drop the ones that have
+    // been unusable for a month so the database does not grow without bound.
+    const cutoff = now - SPENT_CODE_RETENTION_MS;
+    this.data.accessCodes = this.data.accessCodes.filter((c) => {
+      const finishedAt =
+        c.revokedAt || (!c.reusable && c.redeemedAt) || (c.expiresAt <= now ? c.expiresAt : null);
+      if (finishedAt && finishedAt < cutoff) {
+        this.codesByHash.delete(c.codeHash);
+        this.codesById.delete(c.id);
+        removed = true;
+        return false;
+      }
+      return true;
+    });
+
     if (removed) this.save();
+    for (const session of ended) this.emitSessionEnded(session);
   }
 
   // ---- Rooms (O(1) lookups) ----
@@ -319,6 +456,7 @@ class Store {
       roomId: room.id,
       roomCode: room.code,
       event: 'room.created',
+      actorUserId: host.id,
       actorName: host.name,
       actorRole: 'host',
       authMethod: 'account',
@@ -338,19 +476,6 @@ class Store {
 
   getRoomsByHost(hostId) {
     return this.data.rooms.filter((r) => r.hostId === hostId);
-  }
-
-  getAllRoomsPublicSummary() {
-    return this.data.rooms.map((r) => ({
-      id: r.id,
-      code: r.code,
-      title: r.title,
-      description: r.description,
-      hostName: r.hostName,
-      waitingRoomEnabled: r.waitingRoomEnabled,
-      locked: r.locked,
-      createdAt: r.createdAt,
-    }));
   }
 
   updateRoom(roomId, updates) {
@@ -494,12 +619,22 @@ class Store {
   }
 
   // ---- Audit Logs ----
-  addAudit({ roomId = null, roomCode = null, event, actorName, actorRole, authMethod, detail }) {
+  addAudit({
+    roomId = null,
+    roomCode = null,
+    event,
+    actorUserId = null,
+    actorName,
+    actorRole,
+    authMethod,
+    detail,
+  }) {
     this.data.auditLogs.unshift({
       id: generateId('aud'),
       roomId,
       roomCode,
       event,
+      actorUserId,
       actorName,
       actorRole,
       authMethod,
@@ -517,8 +652,12 @@ class Store {
     if (roomId) {
       logs = logs.filter((l) => l.roomId === roomId);
     } else if (hostId) {
+      // A host sees activity in their own rooms plus their own account events,
+      // never another account's sign-ins or email address.
       const hostRoomIds = new Set(this.getRoomsByHost(hostId).map((r) => r.id));
-      logs = logs.filter((l) => !l.roomId || hostRoomIds.has(l.roomId));
+      logs = logs.filter((l) =>
+        l.roomId ? hostRoomIds.has(l.roomId) : Boolean(l.actorUserId) && l.actorUserId === hostId
+      );
     }
     return logs.slice(0, limit);
   }

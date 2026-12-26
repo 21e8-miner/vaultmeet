@@ -12,6 +12,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { CallAudioRecorder, isCallAudioRecordingSupported } from '../lib/audioRecorder';
 import { LiveCaptionTranscriber, isLiveCaptionsSupported } from '../lib/captions';
 import {
   acquireScreenWakeLock,
@@ -129,8 +130,59 @@ const SignalIndicator = React.memo(function SignalIndicator({
   );
 });
 
+/**
+ * Plays one remote participant's audio. It lives outside the video tiles so
+ * that changing layout, pinning, or the active speaker moving into the
+ * spotlight never tears down and restarts anyone's sound.
+ */
+const RemoteAudio = React.memo(function RemoteAudio({
+  stream,
+  sinkId,
+  unlockNonce,
+  onBlocked,
+}: {
+  stream: MediaStream;
+  sinkId?: string;
+  unlockNonce: number;
+  onBlocked: () => void;
+}) {
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+
+  useEffect(() => {
+    const el = audioRef.current;
+    if (!el) return;
+    const tracks = stream.getAudioTracks();
+    const current = el.srcObject instanceof MediaStream ? el.srcObject : null;
+    const unchanged =
+      current !== null &&
+      current.getAudioTracks().length === tracks.length &&
+      tracks.every((t) => current.getTrackById(t.id));
+    // The mesh hands over a new MediaStream wrapper whenever any track arrives;
+    // only touch the element when the audio track itself is different.
+    if (!unchanged) {
+      el.srcObject = tracks.length > 0 ? new MediaStream(tracks) : null;
+    }
+    if (tracks.length > 0) {
+      el.play().catch((err: unknown) => {
+        if (err instanceof DOMException && err.name === 'NotAllowedError') onBlocked();
+      });
+    }
+  }, [stream, unlockNonce, onBlocked]);
+
+  useEffect(() => {
+    const el = audioRef.current as
+      | (HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> })
+      | null;
+    if (el && sinkId && typeof el.setSinkId === 'function') {
+      el.setSinkId(sinkId).catch(() => {});
+    }
+  }, [sinkId]);
+
+  return <audio ref={audioRef} autoPlay />;
+});
+
 export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: MeetingRoomProps) {
-  const { session, iceServers } = useAuth();
+  const { session, iceServers, refresh: refreshAuth } = useAuth();
 
   const [phase, setPhase] = useState<'connecting' | 'waiting' | 'in-call'>('connecting');
   const [reconnecting, setReconnecting] = useState(false);
@@ -173,10 +225,15 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
 
   const [viewMode, setViewMode] = useState<'gallery' | 'speaker'>('gallery');
   const [pinnedPeerId, setPinnedPeerId] = useState<string | null>(null);
+  const [activeSpeakerId, setActiveSpeakerId] = useState<string | null>(null);
+  const [audioBlocked, setAudioBlocked] = useState(false);
+  const [audioUnlockNonce, setAudioUnlockNonce] = useState(0);
   const [sidePanel, setSidePanel] = useState<'participants' | 'chat' | null>(null);
   const [showSecurity, setShowSecurity] = useState(false);
   const [showCodeModal, setShowCodeModal] = useState(false);
   const [isRecording, setIsRecording] = useState(false);
+  const [isRecordingAudio, setIsRecordingAudio] = useState(false);
+  const audioRecordingSupported = useMemo(() => isCallAudioRecordingSupported(), []);
   const [captionsEnabled, setCaptionsEnabled] = useState(false);
   const [captions, setCaptions] = useState<LiveCaptionLine[]>([]);
   const [pushToTalkActive, setPushToTalkActive] = useState(false);
@@ -185,6 +242,7 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
   const wsRef = useRef<WebSocket | null>(null);
   const meshRef = useRef<WebRTCMesh | null>(null);
   const recorderRef = useRef<LocalMeetingRecorder | null>(null);
+  const audioRecorderRef = useRef<CallAudioRecorder | null>(null);
   const transcriberRef = useRef<LiveCaptionTranscriber | null>(null);
   const localStreamRef = useRef<MediaStream | null>(initialStream);
   const displayStreamRef = useRef<MediaStream | null>(null);
@@ -195,6 +253,9 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
   const videoEnabledRef = useRef(videoEnabled);
   const videoQualityRef = useRef(videoQuality);
   const intentionalCloseRef = useRef(false);
+  const pttHeldRef = useRef(false);
+  const iceServersRef = useRef(iceServers);
+  const refreshAuthRef = useRef(refreshAuth);
   const onExitRef = useRef(onExit);
   const toastTimerRef = useRef<number | null>(null);
 
@@ -204,6 +265,14 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
   videoEnabledRef.current = videoEnabled;
   videoQualityRef.current = videoQuality;
   onExitRef.current = onExit;
+  iceServersRef.current = iceServers;
+  refreshAuthRef.current = refreshAuth;
+
+  const handleAudioBlocked = useCallback(() => setAudioBlocked(true), []);
+  const handleUnlockAudio = useCallback(() => {
+    setAudioBlocked(false);
+    setAudioUnlockNonce((n) => n + 1);
+  }, []);
 
   const showToast = useCallback(
     (text: string, opts?: { actionLabel?: string; onAction?: () => void }) => {
@@ -428,13 +497,30 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
           setStartedAt(msg.startedAt || Date.now());
           setParticipants(msg.participants || []);
           setWaiting(msg.waiting || []);
-          setMessages(msg.chatHistory || []);
+          // After a reconnect the server only replays room-wide chat; keep the
+          // direct messages this tab already has.
+          setMessages((prev) => {
+            const history: ChatMessage[] = msg.chatHistory || [];
+            const known = new Set(history.map((m) => m.id));
+            const directOnly = prev.filter((m) => m.isDirect && !known.has(m.id));
+            return [...history, ...directOnly].sort((a, b) => a.timestamp - b.timestamp);
+          });
           setPhase('in-call');
+
+          // A reconnect starts this participant afresh on the server; if an audio
+          // recording is still running here, say so again.
+          if (audioRecorderRef.current?.isRecording) {
+            ws.send(JSON.stringify({ type: 'recording-state', active: true }));
+          }
+
+          // Every peer connection is rebuilt below, so drop streams from the old ones.
+          setRemoteStreams({});
+          setSpeakingPeers({});
 
           meshRef.current?.closeAll();
           const mesh = new WebRTCMesh({
             selfPeerId: msg.selfPeerId,
-            iceServers,
+            iceServers: iceServersRef.current,
             sendSignal: (targetPeerId, data) => {
               sendWs({ type: 'signal', targetPeerId, data });
             },
@@ -467,8 +553,11 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
             prev.some((p) => p.peerId === joined.peerId) ? prev : [...prev, joined]
           );
           meshRef.current?.connectToPeer(joined.peerId);
-          playNotificationChime('joined');
-          showToast(`${joined.name} joined`);
+          // Someone coming back from a network blip is not announced again.
+          if (!msg.rejoined) {
+            playNotificationChime('joined');
+            showToast(`${joined.name} joined`);
+          }
           return;
         }
 
@@ -480,6 +569,13 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
             return copy;
           });
           setPinnedPeerId((prev) => (prev === msg.peerId ? null : prev));
+          setActiveSpeakerId((prev) => (prev === msg.peerId ? null : prev));
+          setSpeakingPeers((prev) => {
+            if (!(msg.peerId in prev)) return prev;
+            const copy = { ...prev };
+            delete copy[msg.peerId];
+            return copy;
+          });
           meshRef.current?.removePeer(msg.peerId);
           return;
         }
@@ -505,6 +601,20 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
           if (msg.screenSharing) {
             setViewMode('speaker');
             setPinnedPeerId(msg.peerId);
+          }
+          return;
+        }
+
+        if (msg.type === 'peer-recording-updated') {
+          setParticipants((prev) =>
+            prev.map((p) => (p.peerId === msg.peerId ? { ...p, recording: Boolean(msg.recording) } : p))
+          );
+          if (msg.peerId !== selfPeerIdRef.current) {
+            showToast(
+              msg.recording
+                ? `${msg.name} started recording this meeting's audio`
+                : `${msg.name} stopped recording`
+            );
           }
           return;
         }
@@ -604,19 +714,42 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
           return;
         }
 
+        if (msg.type === 'rate-limited' || msg.type === 'notice') {
+          showToast(msg.reason || msg.text || 'Please slow down.');
+          return;
+        }
+
         if (
           msg.type === 'join-rejected' ||
           msg.type === 'denied' ||
           msg.type === 'removed' ||
-          msg.type === 'meeting-ended'
+          msg.type === 'meeting-ended' ||
+          msg.type === 'replaced' ||
+          msg.type === 'session-ended'
         ) {
+          // These are final: do not auto-reconnect (two tabs of one session
+          // would otherwise keep knocking each other out).
           intentionalCloseRef.current = true;
           onExitRef.current(msg.reason || 'Meeting ended.');
+          if (msg.type === 'session-ended') {
+            refreshAuthRef.current().catch(() => {});
+          }
         }
       };
 
-      ws.onclose = () => {
+      ws.onclose = (event) => {
         if (intentionalCloseRef.current) return;
+        // 4001 = session ended, 4002 = replaced by a newer connection of this session.
+        if (event.code === 4001 || event.code === 4002) {
+          intentionalCloseRef.current = true;
+          onExitRef.current(
+            event.code === 4002
+              ? 'You joined this meeting from another tab or device.'
+              : 'Your session ended. Please sign in or open your link again.'
+          );
+          if (event.code === 4001) refreshAuthRef.current().catch(() => {});
+          return;
+        }
         if (reconnectAttempt < 5) {
           reconnectAttempt += 1;
           setReconnecting(true);
@@ -640,12 +773,16 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
       }
       meshRef.current?.closeAll();
       recorderRef.current?.stop();
+      audioRecorderRef.current?.stop(); // saves what was recorded when the call ends
       transcriberRef.current?.stop();
       screenAudioCleanupRef.current?.();
       stopMediaStream(localStreamRef.current);
       stopMediaStream(displayStreamRef.current);
     };
-  }, [initialRoom.id, iceServers, sendWs, showToast]);
+    // iceServers is read through a ref on purpose: this effect owns the call's
+    // camera, microphone and connections, and must not restart when an
+    // unrelated settings refresh hands over a new array.
+  }, [initialRoom.id, sendWs, showToast]);
 
   const handleToggleAudio = useCallback(async () => {
     let stream = localStreamRef.current;
@@ -654,6 +791,9 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
     if (existingTrack && existingTrack.readyState === 'live') {
       const next = !audioEnabledRef.current;
       existingTrack.enabled = next;
+      // An explicit mute/unmute takes over from a push-to-talk hold in progress.
+      pttHeldRef.current = false;
+      setPushToTalkActive(false);
       setAudioEnabled(next);
       sendWs({ type: 'media-state', audioEnabled: next });
       return;
@@ -848,6 +988,39 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
     }
   }, [isRecording, showToast]);
 
+  // Audio-only recording: mixes everyone's audio in this browser and saves a file here.
+  const handleToggleAudioRecord = useCallback(async () => {
+    if (audioRecorderRef.current) {
+      audioRecorderRef.current.stop();
+      return;
+    }
+    try {
+      const rec = new CallAudioRecorder();
+      await rec.start((saved) => {
+        if (audioRecorderRef.current === rec) audioRecorderRef.current = null;
+        setIsRecordingAudio(false);
+        sendWs({ type: 'recording-state', active: false });
+        if (!intentionalCloseRef.current) {
+          showToast(
+            saved ? 'Audio recording saved to your downloads.' : 'Nothing was recorded.'
+          );
+        }
+      });
+      audioRecorderRef.current = rec;
+      setIsRecordingAudio(true);
+      sendWs({ type: 'recording-state', active: true });
+      showToast('Recording audio. Everyone in the meeting can see that you are recording.');
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : 'Could not start the audio recording.');
+    }
+  }, [sendWs, showToast]);
+
+  // Keep the recording's mix in step with who is in the call and which mic is in use.
+  useEffect(() => {
+    if (!isRecordingAudio) return;
+    audioRecorderRef.current?.setSources([localStream, ...Object.values(remoteStreams)]);
+  }, [isRecordingAudio, localStream, remoteStreams]);
+
   const handleToggleSidePanel = useCallback((panel: 'participants' | 'chat') => {
     setSidePanel((prev) => {
       const next = prev === panel ? null : panel;
@@ -887,10 +1060,35 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
     });
   }, [showToast]);
 
+  // Push-to-talk release. Also runs when the window loses focus: the keyup never
+  // arrives if the user switches apps with Space held, and the microphone must
+  // not stay open behind their back.
+  const releasePushToTalk = useCallback(() => {
+    if (!pttHeldRef.current) return;
+    pttHeldRef.current = false;
+    const audioTrack = localStreamRef.current?.getAudioTracks()[0];
+    if (audioTrack) audioTrack.enabled = false;
+    setAudioEnabled(false);
+    setPushToTalkActive(false);
+    sendWs({ type: 'media-state', audioEnabled: false });
+  }, [sendWs]);
+
+  useEffect(() => {
+    const onHidden = () => {
+      if (document.visibilityState === 'hidden') releasePushToTalk();
+    };
+    window.addEventListener('blur', releasePushToTalk);
+    document.addEventListener('visibilitychange', onHidden);
+    return () => {
+      window.removeEventListener('blur', releasePushToTalk);
+      document.removeEventListener('visibilitychange', onHidden);
+      releasePushToTalk();
+    };
+  }, [releasePushToTalk]);
+
   // Familiar Zoom keyboard shortcuts (M: mute, V: video, H: hand, C: chat, P: participants, L: captions, Hold Space: Push-to-Talk)
   useEffect(() => {
     if (phase !== 'in-call') return;
-    let pttHeld = false;
 
     const isEditableTarget = (el: EventTarget | null) => {
       if (!(el instanceof HTMLElement)) return false;
@@ -901,15 +1099,22 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || isEditableTarget(e.target)) return;
 
-      if (e.code === 'Space' && !e.repeat && !audioEnabledRef.current) {
-        const audioTrack = localStreamRef.current?.getAudioTracks()[0];
-        if (audioTrack && audioTrack.readyState === 'live') {
+      if (e.code === 'Space') {
+        if (pttHeldRef.current) {
+          // Key auto-repeat while holding: keep it from scrolling or clicking a focused button.
           e.preventDefault();
-          pttHeld = true;
-          audioTrack.enabled = true;
-          setAudioEnabled(true);
-          setPushToTalkActive(true);
-          sendWs({ type: 'media-state', audioEnabled: true });
+          return;
+        }
+        if (!e.repeat && !audioEnabledRef.current) {
+          const audioTrack = localStreamRef.current?.getAudioTracks()[0];
+          if (audioTrack && audioTrack.readyState === 'live') {
+            e.preventDefault();
+            pttHeldRef.current = true;
+            audioTrack.enabled = true;
+            setAudioEnabled(true);
+            setPushToTalkActive(true);
+            sendWs({ type: 'media-state', audioEnabled: true });
+          }
         }
         return;
       }
@@ -929,13 +1134,10 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
     };
 
     const onKeyUp = (e: KeyboardEvent) => {
-      if (e.code === 'Space' && pttHeld) {
-        pttHeld = false;
-        const audioTrack = localStreamRef.current?.getAudioTracks()[0];
-        if (audioTrack) audioTrack.enabled = false;
-        setAudioEnabled(false);
-        setPushToTalkActive(false);
-        sendWs({ type: 'media-state', audioEnabled: false });
+      if (e.code === 'Space' && pttHeldRef.current) {
+        // Releasing Space on a focused button would otherwise also "click" it.
+        e.preventDefault();
+        releasePushToTalk();
       }
     };
 
@@ -953,6 +1155,7 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
     handleToggleHand,
     handleToggleSidePanel,
     handleToggleCaptions,
+    releasePushToTalk,
     sendWs,
   ]);
 
@@ -967,8 +1170,10 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
 
   const handleLeave = useCallback(() => {
     intentionalCloseRef.current = true;
+    // Tell the server this is a deliberate exit, not a dropped connection.
+    sendWs({ type: 'leave' });
     onExit('You left the meeting.');
-  }, [onExit]);
+  }, [sendWs, onExit]);
 
   const handleEndForAll = useCallback(() => {
     intentionalCloseRef.current = true;
@@ -986,6 +1191,20 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
     [selfPeerId, screenSharing, displayStream, localStream, remoteStreams]
   );
 
+  // Remember who spoke last. The spotlight stays on them through pauses and
+  // only moves when someone else actually starts talking.
+  useEffect(() => {
+    setActiveSpeakerId((prev) => {
+      const isTalking = (p: Participant) =>
+        p.peerId !== selfPeerId && p.audioEnabled && Boolean(speakingPeers[p.peerId]);
+      const current = prev ? participants.find((p) => p.peerId === prev) : undefined;
+      if (current && isTalking(current)) return prev;
+      const next = participants.find(isTalking);
+      if (next) return next.peerId;
+      return current ? prev : null;
+    });
+  }, [participants, speakingPeers, selfPeerId]);
+
   const spotlightPeer = useMemo(() => {
     if (participants.length === 0) return null;
     if (pinnedPeerId) {
@@ -994,10 +1213,17 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
     }
     const sharer = participants.find((p) => p.screenSharing);
     if (sharer) return sharer;
-    const speaker = participants.find((p) => speakingPeers[p.peerId] && p.peerId !== selfPeerId);
+    const speaker = activeSpeakerId
+      ? participants.find((p) => p.peerId === activeSpeakerId)
+      : undefined;
     if (speaker) return speaker;
     return participants.find((p) => p.peerId !== selfPeerId) || participants[0];
-  }, [participants, pinnedPeerId, speakingPeers, selfPeerId]);
+  }, [participants, pinnedPeerId, activeSpeakerId, selfPeerId]);
+
+  const recordingByOthers = useMemo(
+    () => participants.filter((p) => p.recording && p.peerId !== selfPeerId),
+    [participants, selfPeerId]
+  );
 
   const gridClass = useMemo(() => {
     const n = participants.length;
@@ -1026,6 +1252,7 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
         mirrorVideo={mirrorVideo}
         onLeave={() => {
           intentionalCloseRef.current = true;
+          sendWs({ type: 'leave' });
           onExit('You left the waiting room.');
         }}
       />
@@ -1061,6 +1288,22 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
             <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/20 text-red-300 text-[10px] font-semibold">
               <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
               REC
+            </span>
+          )}
+          {isRecordingAudio && (
+            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/20 text-red-300 text-[10px] font-semibold whitespace-nowrap">
+              <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+              REC AUDIO
+            </span>
+          )}
+          {recordingByOthers.length > 0 && (
+            <span
+              role="status"
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-red-500/20 text-red-300 text-[10px] font-semibold whitespace-nowrap"
+            >
+              <span className="w-1.5 h-1.5 rounded-full bg-red-500 animate-pulse" />
+              {recordingByOthers.map((p) => p.name).join(', ')}{' '}
+              {recordingByOthers.length === 1 ? 'is' : 'are'} recording audio
             </span>
           )}
 
@@ -1124,7 +1367,6 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
                     isSpeaking={Boolean(speakingPeers[p.peerId])}
                     isPinned={pinnedPeerId === p.peerId}
                     mirrorSelf={mirrorVideo}
-                    speakerDeviceId={preJoin.speakerDeviceId}
                     viewerIsHost={isHost}
                     onTogglePin={handleTogglePin}
                     onHostMute={handleHostMute}
@@ -1145,7 +1387,6 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
                   isSpeaking={Boolean(speakingPeers[spotlightPeer.peerId])}
                   isPinned={pinnedPeerId === spotlightPeer.peerId}
                   mirrorSelf={mirrorVideo}
-                  speakerDeviceId={preJoin.speakerDeviceId}
                   viewerIsHost={isHost}
                   onTogglePin={handleTogglePin}
                   onHostMute={handleHostMute}
@@ -1166,7 +1407,6 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
                           isSpeaking={Boolean(speakingPeers[p.peerId])}
                           isPinned={pinnedPeerId === p.peerId}
                           mirrorSelf={mirrorVideo}
-                          speakerDeviceId={preJoin.speakerDeviceId}
                           viewerIsHost={isHost}
                           compact
                           onTogglePin={handleTogglePin}
@@ -1273,6 +1513,8 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
         screenSharing={screenSharing}
         canScreenShare={isHost || room.allowScreenShare !== false}
         isRecording={isRecording}
+        isRecordingAudio={isRecordingAudio}
+        audioRecordingSupported={audioRecordingSupported}
         captionsEnabled={captionsEnabled}
         captionsSupported={captionsSupported}
         handRaised={handRaised}
@@ -1290,6 +1532,7 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
         onToggleVideo={handleToggleVideo}
         onToggleScreenShare={handleToggleScreenShare}
         onToggleRecord={handleToggleRecord}
+        onToggleAudioRecord={handleToggleAudioRecord}
         onToggleCaptions={handleToggleCaptions}
         onToggleHand={handleToggleHand}
         onSendReaction={handleSendReaction}
@@ -1306,6 +1549,32 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
 
       {showCodeModal && isHost && (
         <OneTimeCodeModal room={room} onClose={() => setShowCodeModal(false)} />
+      )}
+
+      {/* One always-mounted audio element per remote participant */}
+      {participants.map((p) => {
+        const stream = p.peerId === selfPeerId ? null : remoteStreams[p.peerId];
+        return stream ? (
+          <RemoteAudio
+            key={p.peerId}
+            stream={stream}
+            sinkId={preJoin.speakerDeviceId}
+            unlockNonce={audioUnlockNonce}
+            onBlocked={handleAudioBlocked}
+          />
+        ) : null;
+      })}
+
+      {audioBlocked && (
+        <div className="absolute inset-x-0 top-14 z-40 flex justify-center px-4">
+          <button
+            type="button"
+            onClick={handleUnlockAudio}
+            className="px-4 py-2.5 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] text-white text-sm font-semibold shadow-xl cursor-pointer"
+          >
+            Your browser paused meeting audio — click here to hear everyone
+          </button>
+        </div>
       )}
     </div>
   );

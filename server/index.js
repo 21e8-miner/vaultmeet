@@ -6,8 +6,9 @@ import zlib from 'node:zlib';
 import express from 'express';
 import helmet from 'helmet';
 import cookieParser from 'cookie-parser';
-import { config } from './config.js';
+import { config, getIceServersFor } from './config.js';
 import { requireCsrfHeader } from './security.js';
+import { store } from './store.js';
 import { attachSession, createAuthRouter } from './routes/auth.js';
 import { createRoomsRouter } from './routes/rooms.js';
 import { SignalingHub } from './signaling.js';
@@ -15,7 +16,7 @@ import { SignalingHub } from './signaling.js';
 const app = express();
 app.disable('x-powered-by');
 if (config.trustProxy) {
-  app.set('trust proxy', 1);
+  app.set('trust proxy', config.trustProxyHops);
 }
 
 // In-memory pre-compressed static asset cache (Brotli + Gzip + ETag) for sub-millisecond serving
@@ -101,23 +102,41 @@ function sendCachedAsset(req, res, filePath, cacheControl) {
   return true;
 }
 
+// Same-origin signaling socket, spelled out for browsers whose CSP 'self' does not cover ws(s):
+function signalingSocketSources(req) {
+  const host = String(req.headers.host || '');
+  return /^[A-Za-z0-9.-]+(:\d{1,5})?$/.test(host) ? [`ws://${host}`, `wss://${host}`] : [];
+}
+
 app.use(
   helmet({
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
-        scriptSrc: ["'self'", "'unsafe-inline'"],
+        // The Vite build ships only external module scripts, so no inline script is allowed.
+        scriptSrc: ["'self'"],
         styleSrc: ["'self'", "'unsafe-inline'"],
         fontSrc: ["'self'", 'data:'],
         imgSrc: ["'self'", 'data:', 'blob:'],
         mediaSrc: ["'self'", 'blob:', 'mediastream:'],
-        connectSrc: ["'self'", 'ws:', 'wss:'],
+        connectSrc: ["'self'", (req) => signalingSocketSources(req).join(' ') || "'self'"],
+        objectSrc: ["'none'"],
+        baseUri: ["'self'"],
+        formAction: ["'self'"],
         frameAncestors: ["'none'"],
       },
     },
     crossOriginEmbedderPolicy: false,
   })
 );
+
+app.use((_req, res, next) => {
+  res.setHeader(
+    'Permissions-Policy',
+    'camera=(self), microphone=(self), display-capture=(self), geolocation=(), payment=(), usb=()'
+  );
+  next();
+});
 
 app.use(express.json({ limit: '64kb' }));
 app.use(cookieParser());
@@ -129,11 +148,13 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, service: 'VaultMeet', timestamp: Date.now() });
 });
 
-app.get('/api/config', (_req, res) => {
-  res.setHeader('Cache-Control', 'private, max-age=300');
+app.get('/api/config', (req, res) => {
+  // The answer depends on who is asking (TURN credentials need a session), so it is not cached.
+  res.setHeader('Cache-Control', 'no-store');
   res.json({
-    iceServers: config.iceServers,
+    iceServers: getIceServersFor(req.session),
     demoMode: config.demoMode,
+    allowSignup: config.allowSignup,
     encryption: 'WebRTC DTLS-SRTP (Peer Encrypted)',
   });
 });
@@ -147,6 +168,23 @@ const signalingHub = new SignalingHub(server);
 app.use('/api/auth', createAuthRouter());
 app.use('/api/rooms', createRoomsRouter(signalingHub));
 
+// Unknown API routes and API errors answer in JSON, like every other API response.
+app.use('/api', (_req, res) => {
+  res.status(404).json({ error: 'Not found.' });
+});
+
+app.use((err, req, res, next) => {
+  if (res.headersSent || !req.path.startsWith('/api')) return next(err);
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'Request is too large.' });
+  }
+  if (err?.type === 'entity.parse.failed' || err instanceof SyntaxError) {
+    return res.status(400).json({ error: 'Request body is not valid JSON.' });
+  }
+  console.error('[VaultMeet] Request failed:', err);
+  return res.status(500).json({ error: 'Something went wrong. Please try again.' });
+});
+
 // Pre-warm Brotli/Gzip asset buffers on startup (auto-refreshes if rebuilt)
 warmStaticCache();
 
@@ -158,7 +196,9 @@ if (fs.existsSync(config.clientDistDir)) {
     const safeName = path.basename(req.params.file);
     const fullPath = path.join(assetsDir, safeName);
     if (!sendCachedAsset(req, res, fullPath, 'public, max-age=31536000, immutable')) {
-      return next();
+      // A missing hashed asset (e.g. a tab still open from before a deploy) must
+      // be a 404, not the HTML shell served with a 200.
+      res.status(404).type('text/plain').send('Not found');
     }
   });
 
@@ -181,11 +221,40 @@ if (fs.existsSync(config.clientDistDir)) {
 }
 
 server.listen(config.port, config.host, () => {
-  console.log(`\n  VaultMeet Secure Conferencing running on http://localhost:${config.port}`);
+  const { port } = server.address();
+  console.log(`\n  VaultMeet Secure Conferencing running on http://localhost:${port}`);
   if (config.demoMode) {
-    console.log('  Demo Mode Active:');
+    console.log('  Demo Mode Active (accounts with published passwords exist):');
     console.log('    Host:   host@vaultmeet.local   / HostSecure!2026');
     console.log('    Client: client@vaultmeet.local / ClientSecure!2026');
+    if (config.isProd) {
+      console.warn(
+        '  Note: the demo host password is public, so anyone can sign in as that host. Set DEMO_MODE=false to turn the demo accounts off.'
+      );
+    }
+  }
+  if (!config.allowSignup) {
+    console.log(
+      '  Account sign-up is closed (set BOOTSTRAP_HOST_EMAIL / BOOTSTRAP_HOST_PASSWORD to create a host, or ALLOW_SIGNUP=true).'
+    );
   }
   console.log('');
 });
+
+// Stop cleanly: tell connected clients, write pending data, then exit.
+let shuttingDown = false;
+function shutdown(signal) {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`\n  ${signal} received, shutting down…`);
+  signalingHub.close();
+  server.close();
+  server.closeIdleConnections?.();
+  store
+    .close()
+    .catch((err) => console.error('[VaultMeet] Final save failed:', err.message))
+    .finally(() => process.exit(0));
+  setTimeout(() => process.exit(1), 5000).unref();
+}
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));

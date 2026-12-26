@@ -1,6 +1,6 @@
 import { Router } from 'express';
-import { config } from '../config.js';
-import { store } from '../store.js';
+import { config, getIceServersFor } from '../config.js';
+import { DEMO_ACCOUNT_EMAILS, store } from '../store.js';
 import {
   SlidingRateLimiter,
   clearSessionCookie,
@@ -13,9 +13,18 @@ import {
   verifyPassword,
 } from '../security.js';
 
+// Failed sign-ins are limited per account-and-address, and per address overall
+// so one client cannot work through a list of emails.
 const loginLimiter = new SlidingRateLimiter({ windowMs: 15 * 60 * 1000, maxAttempts: 12 });
+const loginIpLimiter = new SlidingRateLimiter({ windowMs: 15 * 60 * 1000, maxAttempts: 40 });
 const registerLimiter = new SlidingRateLimiter({ windowMs: 15 * 60 * 1000, maxAttempts: 10 });
 const otcLimiter = new SlidingRateLimiter({ windowMs: 15 * 60 * 1000, maxAttempts: 15 });
+const previewLimiter = new SlidingRateLimiter({ windowMs: 15 * 60 * 1000, maxAttempts: 30 });
+
+// Express 4 does not catch rejections from async handlers on its own.
+const asyncRoute = (handler) => (req, res, next) => {
+  Promise.resolve(handler(req, res, next)).catch(next);
+};
 
 export function attachSession(req, _res, next) {
   const token = req.cookies?.[config.sessionCookieName];
@@ -64,7 +73,8 @@ export function createAuthRouter() {
         authenticated: false,
         session: null,
         demoMode: config.demoMode,
-        iceServers: config.iceServers,
+        allowSignup: config.allowSignup,
+        iceServers: getIceServersFor(null),
       });
     }
     let allowedRoom = null;
@@ -86,118 +96,150 @@ export function createAuthRouter() {
       session: serializeSession(req.session),
       allowedRoom,
       demoMode: config.demoMode,
-      iceServers: config.iceServers,
+      allowSignup: config.allowSignup,
+      iceServers: getIceServersFor(req.session),
     });
   });
 
-  router.post('/register', (req, res) => {
-    const ip = getClientIp(req);
-    const rate = registerLimiter.check(ip);
-    if (!rate.allowed) {
-      return res
-        .status(429)
-        .json({ error: `Too many registration attempts. Try again in ${rate.retryAfterSec}s.` });
-    }
+  router.post(
+    '/register',
+    asyncRoute(async (req, res) => {
+      if (!config.allowSignup) {
+        return res.status(403).json({
+          error: 'Account sign-up is turned off on this server. Ask the administrator for a host account.',
+        });
+      }
 
-    const email = validateEmail(req.body?.email);
-    const name = sanitizeText(req.body?.name, 60);
-    const password = req.body?.password;
-    const role = req.body?.role === 'host' ? 'host' : 'client';
+      const ip = getClientIp(req);
+      const rate = registerLimiter.check(ip);
+      if (!rate.allowed) {
+        return res
+          .status(429)
+          .json({ error: `Too many registration attempts. Try again in ${rate.retryAfterSec}s.` });
+      }
 
-    if (!email) {
-      return res.status(400).json({ error: 'Please enter a valid email address.' });
-    }
-    if (name.length < 2) {
-      return res.status(400).json({ error: 'Please enter your full name (at least 2 characters).' });
-    }
-    const pwdError = validatePasswordStrength(password);
-    if (pwdError) {
-      return res.status(400).json({ error: pwdError });
-    }
-    if (store.findUserByEmail(email)) {
-      return res.status(409).json({ error: 'An account with this email already exists.' });
-    }
+      const email = validateEmail(req.body?.email);
+      const name = sanitizeText(req.body?.name, 60);
+      const password = req.body?.password;
+      const role = req.body?.role === 'host' ? 'host' : 'client';
 
-    const user = store.createUser({ email, name, role, password });
-    const { rawToken, session } = store.createSession({
-      userId: user.id,
-      role: user.role,
-      authMethod: 'account',
-      displayName: user.name,
-      email: user.email,
-      ttlMs: config.accountSessionTtlMs,
-    });
+      if (!email) {
+        return res.status(400).json({ error: 'Please enter a valid email address.' });
+      }
+      if (name.length < 2) {
+        return res
+          .status(400)
+          .json({ error: 'Please enter your full name (at least 2 characters).' });
+      }
+      const pwdError = validatePasswordStrength(password);
+      if (pwdError) {
+        return res.status(400).json({ error: pwdError });
+      }
+      if (store.findUserByEmail(email)) {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
 
-    store.addAudit({
-      event: 'auth.registered',
-      actorName: user.name,
-      actorRole: user.role,
-      authMethod: 'account',
-      detail: `Created verified ${user.role} account (${user.email})`,
-    });
+      const user = await store.createUser({ email, name, role, password });
+      if (!user) {
+        return res.status(409).json({ error: 'An account with this email already exists.' });
+      }
 
-    setSessionCookie(res, req, rawToken, config.accountSessionTtlMs);
-    return res.status(201).json({
-      authenticated: true,
-      session: serializeSession(session),
-    });
-  });
+      if (req.session) {
+        store.deleteSessionById(req.session.id);
+      }
+      const { rawToken, session } = store.createSession({
+        userId: user.id,
+        role: user.role,
+        authMethod: 'account',
+        displayName: user.name,
+        email: user.email,
+        ttlMs: config.accountSessionTtlMs,
+      });
 
-  router.post('/login', (req, res) => {
-    const ip = getClientIp(req);
-    const email = validateEmail(req.body?.email);
-    const password = typeof req.body?.password === 'string' ? req.body.password : '';
-    const rateKey = `${ip}:${email || 'unknown'}`;
-    const rate = loginLimiter.check(rateKey);
-    if (!rate.allowed) {
-      return res
-        .status(429)
-        .json({ error: `Too many sign-in attempts. Try again in ${rate.retryAfterSec}s.` });
-    }
+      store.addAudit({
+        event: 'auth.registered',
+        actorUserId: user.id,
+        actorName: user.name,
+        actorRole: user.role,
+        authMethod: 'account',
+        detail: `Created ${user.role} account (${user.email})`,
+      });
 
-    if (!email || !password) {
-      return res.status(400).json({ error: 'Email and password are required.' });
-    }
+      setSessionCookie(res, req, rawToken, config.accountSessionTtlMs);
+      return res.status(201).json({
+        authenticated: true,
+        session: serializeSession(session),
+        iceServers: getIceServersFor(session),
+      });
+    })
+  );
 
-    const user = store.findUserByEmail(email);
-    if (!user || !verifyPassword(password, user.passwordHash)) {
-      return res.status(401).json({ error: 'Invalid email or password.' });
-    }
+  router.post(
+    '/login',
+    asyncRoute(async (req, res) => {
+      const ip = getClientIp(req);
+      const email = validateEmail(req.body?.email);
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const rateKey = `${ip}:${email || 'unknown'}`;
+      const ipRate = loginIpLimiter.check(ip);
+      const rate = ipRate.allowed ? loginLimiter.check(rateKey) : ipRate;
+      if (!rate.allowed) {
+        return res
+          .status(429)
+          .json({ error: `Too many sign-in attempts. Try again in ${rate.retryAfterSec}s.` });
+      }
 
-    loginLimiter.reset(rateKey);
+      if (!email || !password) {
+        return res.status(400).json({ error: 'Email and password are required.' });
+      }
 
-    if (req.session) {
-      store.deleteSessionById(req.session.id);
-    }
+      const user = store.findUserByEmail(email);
+      // Always run the hash, even for an unknown email (see verifyPassword).
+      const passwordOk = await verifyPassword(password, user?.passwordHash);
+      // Demo accounts have published passwords; outside demo mode they are locked.
+      const lockedDemoAccount = !config.demoMode && DEMO_ACCOUNT_EMAILS.has(email);
+      if (!user || !passwordOk || lockedDemoAccount) {
+        return res.status(401).json({ error: 'Invalid email or password.' });
+      }
 
-    const { rawToken, session } = store.createSession({
-      userId: user.id,
-      role: user.role,
-      authMethod: 'account',
-      displayName: user.name,
-      email: user.email,
-      ttlMs: config.accountSessionTtlMs,
-    });
+      loginLimiter.reset(rateKey);
+      loginIpLimiter.forgive(ip);
 
-    store.addAudit({
-      event: 'auth.login',
-      actorName: user.name,
-      actorRole: user.role,
-      authMethod: 'account',
-      detail: `Signed in via account credentials`,
-    });
+      if (req.session) {
+        store.deleteSessionById(req.session.id);
+      }
 
-    setSessionCookie(res, req, rawToken, config.accountSessionTtlMs);
-    return res.json({
-      authenticated: true,
-      session: serializeSession(session),
-    });
-  });
+      const { rawToken, session } = store.createSession({
+        userId: user.id,
+        role: user.role,
+        authMethod: 'account',
+        displayName: user.name,
+        email: user.email,
+        ttlMs: config.accountSessionTtlMs,
+      });
+
+      store.addAudit({
+        event: 'auth.login',
+        actorUserId: user.id,
+        actorName: user.name,
+        actorRole: user.role,
+        authMethod: 'account',
+        detail: `Signed in via account credentials`,
+      });
+
+      setSessionCookie(res, req, rawToken, config.accountSessionTtlMs);
+      return res.json({
+        authenticated: true,
+        session: serializeSession(session),
+        iceServers: getIceServersFor(session),
+      });
+    })
+  );
 
   // Read-only invite preview (safe for link previews — does NOT burn the token)
   router.get('/invite/:code', (req, res) => {
     const ip = getClientIp(req);
-    const rate = otcLimiter.check(`preview:${ip}`);
+    const rate = previewLimiter.check(ip);
     if (!rate.allowed) {
       return res
         .status(429)
@@ -257,7 +299,8 @@ export function createAuthRouter() {
           ? codeRecord.label
           : '',
       bypassWaitingRoom: Boolean(codeRecord.bypassWaitingRoom),
-      iceServers: config.iceServers,
+      // STUN only until the link is redeemed; TURN credentials come with the session.
+      iceServers: getIceServersFor(req.session && isSameRedeemerSession ? req.session : null),
       room: {
         id: room.id,
         code: room.code,
@@ -342,6 +385,8 @@ export function createAuthRouter() {
       email: null,
       allowedRoomId: room.id,
       bypassWaitingRoom: codeRecord.bypassWaitingRoom,
+      // Single-use links identify one person; a shared link does not.
+      inviteCodeId: codeRecord.reusable ? null : codeRecord.id,
       ttlMs: config.otcSessionTtlMs,
     });
 
@@ -352,12 +397,15 @@ export function createAuthRouter() {
       store.save();
     }
 
-    otcLimiter.reset(ip);
+    // A successful join is not counted against the limit. The limit is not
+    // reset either: one working link must not buy unlimited guesses at others.
+    otcLimiter.forgive(ip);
     setSessionCookie(res, req, rawToken, config.otcSessionTtlMs);
 
     return res.json({
       authenticated: true,
       session: serializeSession(session),
+      iceServers: getIceServersFor(session),
       room: {
         id: room.id,
         code: room.code,

@@ -16,7 +16,7 @@ function extractCode(input: string): string {
 }
 
 export function AuthPortal({ onAuthenticatedRoom }: AuthPortalProps) {
-  const { login, register, redeemCode, demoMode } = useAuth();
+  const { login, register, redeemCode, demoMode, allowSignup } = useAuth();
   const [mode, setMode] = useState<'signin' | 'join' | 'signup'>('signin');
 
   // Host Sign In / Sign Up
@@ -198,19 +198,21 @@ export function AuthPortal({ onAuthenticatedRoom }: AuthPortalProps) {
                   {submitting ? 'Signing in…' : 'Sign In'}
                 </button>
 
-                <div className="text-center text-xs text-slate-400 pt-1">
-                  New host?{' '}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMode('signup');
-                      setError(null);
-                    }}
-                    className="text-[#2d8cff] hover:underline font-medium cursor-pointer"
-                  >
-                    Create account
-                  </button>
-                </div>
+                {allowSignup && (
+                  <div className="text-center text-xs text-slate-400 pt-1">
+                    New host?{' '}
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMode('signup');
+                        setError(null);
+                      }}
+                      className="text-[#2d8cff] hover:underline font-medium cursor-pointer"
+                    >
+                      Create account
+                    </button>
+                  </div>
+                )}
               </form>
             )}
 
@@ -265,7 +267,7 @@ export function AuthPortal({ onAuthenticatedRoom }: AuthPortalProps) {
             )}
 
             {/* CREATE HOST ACCOUNT */}
-            {mode === 'signup' && (
+            {mode === 'signup' && allowSignup && (
               <form onSubmit={handleSignUp} className="space-y-3.5">
                 <div className="space-y-1.5">
                   <label htmlFor="signup-name" className="block text-xs font-medium text-slate-300">

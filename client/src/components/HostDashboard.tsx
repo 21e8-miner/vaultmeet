@@ -12,7 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
-import { api } from '../lib/api';
+import { ApiError, api } from '../lib/api';
 import type { AuditLogEntry, RoomSummary } from '../types';
 import { ModalDialog } from './ModalDialog';
 import { OneTimeCodeModal } from './OneTimeCodeModal';
@@ -32,7 +32,7 @@ export function HostDashboard({
   bannerMessage,
   onDismissBanner,
 }: HostDashboardProps) {
-  const { session, logout } = useAuth();
+  const { session, logout, refresh } = useAuth();
   const isHostUser = session?.role === 'host' && session.authMethod === 'account';
 
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
@@ -62,11 +62,17 @@ export function HostDashboard({
       setAuditLogs(res.auditLogs || []);
       setError(null);
     } catch (err) {
+      // The session expired or was ended elsewhere: go back to the sign-in page
+      // instead of showing an error every 15 seconds.
+      if (err instanceof ApiError && err.status === 401) {
+        refresh().catch(() => {});
+        return;
+      }
       setError(err instanceof Error ? err.message : 'Unable to load meetings.');
     } finally {
       setLoading(false);
     }
-  }, []);
+  }, [refresh]);
 
   useEffect(() => {
     loadRooms();
