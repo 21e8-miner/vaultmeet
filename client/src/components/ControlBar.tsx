@@ -2,6 +2,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Captions,
   CircleDot,
+  Disc,
   Hand,
   MessageSquare,
   Mic,
@@ -27,6 +28,8 @@ interface ControlBarProps {
   screenSharing: boolean;
   canScreenShare: boolean;
   isRecording: boolean;
+  isRecordingAudio: boolean;
+  audioRecordingSupported: boolean;
   captionsEnabled: boolean;
   captionsSupported: boolean;
   handRaised: boolean;
@@ -44,6 +47,7 @@ interface ControlBarProps {
   onToggleVideo: () => void;
   onToggleScreenShare: () => void;
   onToggleRecord: () => void;
+  onToggleAudioRecord: () => void;
   onToggleCaptions: () => void;
   onToggleHand: () => void;
   onSendReaction: (emoji: string) => void;
@@ -64,6 +68,8 @@ export const ControlBar = React.memo(function ControlBar({
   screenSharing,
   canScreenShare,
   isRecording,
+  isRecordingAudio,
+  audioRecordingSupported,
   captionsEnabled,
   captionsSupported,
   handRaised,
@@ -81,6 +87,7 @@ export const ControlBar = React.memo(function ControlBar({
   onToggleVideo,
   onToggleScreenShare,
   onToggleRecord,
+  onToggleAudioRecord,
   onToggleCaptions,
   onToggleHand,
   onSendReaction,
@@ -349,6 +356,24 @@ export const ControlBar = React.memo(function ControlBar({
                 <span>{isRecording ? 'Stop Recording' : 'Record to Computer'}</span>
               </button>
 
+              {audioRecordingSupported && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOpenMenu(null);
+                    onToggleAudioRecord();
+                  }}
+                  className="w-full px-3 py-2.5 rounded-xl hover:bg-white/[0.07] text-white flex items-center gap-2.5 cursor-pointer"
+                >
+                  {isRecordingAudio ? (
+                    <Square className="w-4 h-4 text-red-400 fill-red-400" aria-hidden="true" />
+                  ) : (
+                    <Disc className="w-4 h-4 text-slate-300" aria-hidden="true" />
+                  )}
+                  <span>{isRecordingAudio ? 'Stop Audio Recording' : 'Record Audio Only'}</span>
+                </button>
+              )}
+
               <details className="border-t border-white/[0.08] my-1 pt-1">
                 <summary className="list-none w-full px-3 py-2 rounded-xl hover:bg-white/[0.07] text-slate-300 text-left cursor-pointer select-none">
                   Audio & Video Settings
@@ -410,7 +435,7 @@ export const ControlBar = React.memo(function ControlBar({
             aria-expanded={openMenu === 'more'}
             onClick={() => toggleMenu('more')}
             className={`flex flex-col items-center justify-center min-w-[54px] py-1.5 px-2.5 rounded-xl transition cursor-pointer ${
-              isRecording
+              isRecording || isRecordingAudio
                 ? 'text-red-400'
                 : captionsEnabled
                   ? 'text-[#2d8cff]'

@@ -8,6 +8,7 @@
     "dev:client": "npm --prefix client run dev",
     "build": "npm --prefix client run build",
     "start": "node server/index.js",
+    "test": "node --test test/*.test.js",
     "install:all": "npm install && npm --prefix client install"
   },
   "dependencies": {
@@ -15,5 +16,8 @@
     "express": "^4.21.2",
     "helmet": "^8.1.0",
     "ws": "^8.18.1"
+  },
+  "engines": {
+    "node": ">=20"
   }
 }

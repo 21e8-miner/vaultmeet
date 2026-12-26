@@ -19,7 +19,6 @@ interface VideoTileProps {
   isSpeaking: boolean;
   isPinned: boolean;
   mirrorSelf?: boolean;
-  speakerDeviceId?: string;
   viewerIsHost: boolean;
   compact?: boolean;
   onTogglePin: (peerId: string) => void;
@@ -60,7 +59,6 @@ export const VideoTile = React.memo(function VideoTile({
   isSpeaking,
   isPinned,
   mirrorSelf = true,
-  speakerDeviceId,
   viewerIsHost,
   compact = false,
   onTogglePin,
@@ -78,16 +76,15 @@ export const VideoTile = React.memo(function VideoTile({
     typeof document !== 'undefined' &&
     Boolean(document.pictureInPictureEnabled);
 
+  // Picture only. Remote audio is played by MeetingRoom's own <audio> elements,
+  // so remounting or re-pointing a tile never interrupts anyone's sound.
   useEffect(() => {
     const el = videoRef.current;
     if (!el) return;
-    el.srcObject = stream || null;
-
-    if (!isSelf && speakerDeviceId && 'setSinkId' in el) {
-      const mediaEl = el as HTMLVideoElement & { setSinkId?: (id: string) => Promise<void> };
-      mediaEl.setSinkId?.(speakerDeviceId).catch(() => {});
+    if (el.srcObject !== stream) {
+      el.srcObject = stream || null;
     }
-  }, [stream, isSelf, speakerDeviceId]);
+  }, [stream]);
 
   const shouldMirror = isSelf && mirrorSelf && !participant.screenSharing;
 
@@ -131,7 +128,7 @@ export const VideoTile = React.memo(function VideoTile({
         ref={videoRef}
         autoPlay
         playsInline
-        muted={isSelf}
+        muted
         className={`w-full h-full transform-gpu ${
           participant.screenSharing ? 'object-contain bg-black' : 'object-cover'
         } ${shouldMirror ? '-scale-x-100' : ''} ${showVideo ? 'opacity-100' : 'opacity-0'}`}

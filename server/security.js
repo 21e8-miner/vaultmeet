@@ -1,5 +1,9 @@
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import { config } from './config.js';
+
+const scryptAsync = promisify(crypto.scrypt);
+const SCRYPT_PARAMS = { N: 16384, r: 8, p: 1 };
 
 const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -16,21 +20,43 @@ export function generateSessionToken() {
   return crypto.randomBytes(32).toString('base64url');
 }
 
-export function hashPassword(password) {
+function parseStoredHash(storedHash) {
+  if (!storedHash || typeof storedHash !== 'string') return null;
+  const parts = storedHash.split('$');
+  if (parts.length !== 3 || parts[0] !== 'scrypt') return null;
+  const expected = Buffer.from(parts[2], 'hex');
+  if (expected.length === 0) return null;
+  return { salt: parts[1], expected };
+}
+
+/** Synchronous hashing, for startup seeding only. Request handlers use hashPassword(). */
+export function hashPasswordSync(password) {
   const salt = crypto.randomBytes(16).toString('hex');
-  const derived = crypto.scryptSync(password, salt, 64, { N: 16384, r: 8, p: 1 });
+  const derived = crypto.scryptSync(password, salt, 64, SCRYPT_PARAMS);
   return `scrypt$${salt}$${derived.toString('hex')}`;
 }
 
-export function verifyPassword(password, storedHash) {
-  if (!storedHash || typeof storedHash !== 'string') return false;
-  const parts = storedHash.split('$');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
-  const [, salt, expectedHex] = parts;
-  const expected = Buffer.from(expectedHex, 'hex');
-  const actual = crypto.scryptSync(password, salt, expected.length, { N: 16384, r: 8, p: 1 });
-  if (actual.length !== expected.length) return false;
-  return crypto.timingSafeEqual(actual, expected);
+/**
+ * scrypt runs on the libuv thread pool here, so a sign-in never stalls the
+ * event loop that is also relaying live call signaling.
+ */
+export async function hashPassword(password) {
+  const salt = crypto.randomBytes(16).toString('hex');
+  const derived = await scryptAsync(password, salt, 64, SCRYPT_PARAMS);
+  return `scrypt$${salt}$${derived.toString('hex')}`;
+}
+
+// Verified against when the account does not exist, so a miss costs the same
+// time as a wrong password and response timing does not reveal which emails
+// have accounts.
+const DUMMY_HASH = hashPasswordSync(crypto.randomBytes(18).toString('base64'));
+
+export async function verifyPassword(password, storedHash) {
+  const parsed = parseStoredHash(storedHash) || parseStoredHash(DUMMY_HASH);
+  const isRealHash = Boolean(parseStoredHash(storedHash));
+  const actual = await scryptAsync(String(password), parsed.salt, parsed.expected.length, SCRYPT_PARAMS);
+  const matches = crypto.timingSafeEqual(actual, parsed.expected);
+  return isRealHash && matches;
 }
 
 export function validatePasswordStrength(password) {
@@ -99,29 +125,25 @@ export function normalizeRoomCode(input) {
 }
 
 export function isHttpsRequest(req) {
-  if (req.secure) return true;
-  const proto = req.headers['x-forwarded-proto'];
-  if (typeof proto === 'string' && proto.split(',')[0].trim() === 'https') return true;
-  return false;
+  // With `trust proxy` configured, Express derives req.secure from X-Forwarded-Proto.
+  return Boolean(req.secure);
+}
+
+function sessionCookieOptions(req) {
+  return {
+    httpOnly: true,
+    sameSite: 'lax',
+    secure: isHttpsRequest(req),
+    path: '/',
+  };
 }
 
 export function setSessionCookie(res, req, token, maxAgeMs) {
-  res.cookie(config.sessionCookieName, token, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: config.isProd ? isHttpsRequest(req) : false,
-    path: '/',
-    maxAge: maxAgeMs,
-  });
+  res.cookie(config.sessionCookieName, token, { ...sessionCookieOptions(req), maxAge: maxAgeMs });
 }
 
 export function clearSessionCookie(res, req) {
-  res.clearCookie(config.sessionCookieName, {
-    httpOnly: true,
-    sameSite: 'lax',
-    secure: config.isProd ? isHttpsRequest(req) : false,
-    path: '/',
-  });
+  res.clearCookie(config.sessionCookieName, sessionCookieOptions(req));
 }
 
 export function parseCookieHeader(cookieHeader) {
@@ -160,6 +182,10 @@ export class SlidingRateLimiter {
     this.windowMs = windowMs;
     this.maxAttempts = maxAttempts;
     this.buckets = new Map();
+    // Keys can be attacker-chosen (IP + email), so idle buckets are swept out
+    // instead of being kept forever.
+    this.sweepTimer = setInterval(() => this.sweep(), Math.min(windowMs, 60_000));
+    this.sweepTimer.unref?.();
   }
 
   check(key) {
@@ -177,15 +203,61 @@ export class SlidingRateLimiter {
     return { allowed: true, retryAfterSec: 0 };
   }
 
+  /** Takes back the attempt that check() just recorded, so successes are not counted. */
+  forgive(key) {
+    const entries = this.buckets.get(key);
+    if (!entries) return;
+    entries.pop();
+    if (entries.length === 0) this.buckets.delete(key);
+  }
+
   reset(key) {
     this.buckets.delete(key);
   }
+
+  sweep(now = Date.now()) {
+    const cutoff = now - this.windowMs;
+    for (const [key, entries] of this.buckets) {
+      if (entries.length === 0 || entries[entries.length - 1] <= cutoff) {
+        this.buckets.delete(key);
+      }
+    }
+  }
 }
 
-export function getClientIp(req) {
-  const forwarded = req.headers['x-forwarded-for'];
-  if (config.trustProxy && typeof forwarded === 'string') {
-    return forwarded.split(',')[0].trim();
+/** Per-connection allowance for WebSocket messages: `capacity` in a burst, `refillPerSec` sustained. */
+export class TokenBucket {
+  constructor({ capacity, refillPerSec }) {
+    this.capacity = capacity;
+    this.refillPerSec = refillPerSec;
+    this.tokens = capacity;
+    this.updatedAt = Date.now();
   }
-  return req.socket?.remoteAddress || 'unknown';
+
+  take(now = Date.now()) {
+    const elapsedSec = Math.max(0, now - this.updatedAt) / 1000;
+    this.tokens = Math.min(this.capacity, this.tokens + elapsedSec * this.refillPerSec);
+    this.updatedAt = now;
+    if (this.tokens < 1) return false;
+    this.tokens -= 1;
+    return true;
+  }
+}
+
+/**
+ * The address of the real client. X-Forwarded-For is only read through the
+ * configured number of trusted proxy hops, counted from the right: everything
+ * to the left of that is whatever the caller chose to send, and using it would
+ * let anyone pick a fresh rate-limit key for every request.
+ */
+export function getClientIp(req) {
+  if (typeof req.ip === 'string' && req.ip) return req.ip; // Express applies `trust proxy`
+  const remote = req.socket?.remoteAddress || 'unknown';
+  if (!config.trustProxyHops) return remote;
+  const chain = String(req.headers?.['x-forwarded-for'] || '')
+    .split(',')
+    .map((part) => part.trim())
+    .filter(Boolean);
+  chain.push(remote);
+  return chain[Math.max(0, chain.length - 1 - config.trustProxyHops)];
 }

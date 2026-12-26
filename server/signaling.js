@@ -1,9 +1,74 @@
 import { WebSocketServer } from 'ws';
 import { config } from './config.js';
 import { store } from './store.js';
-import { generateId, parseCookieHeader, sanitizeText } from './security.js';
+import { TokenBucket, generateId, parseCookieHeader, sanitizeText } from './security.js';
 
 const ALLOWED_REACTIONS = new Set(['👍', '👏', '❤️', '🎉', '😂', '😮', '🔥', '🙌']);
+
+// Per-connection message allowances. WebRTC setup legitimately sends a burst of
+// ICE candidates to every peer; everything else is typed or clicked by a person.
+const RATE_LIMITS = {
+  signal: { capacity: 600, refillPerSec: 120 },
+  chat: { capacity: 8, refillPerSec: 1 },
+  reaction: { capacity: 10, refillPerSec: 2 },
+  caption: { capacity: 20, refillPerSec: 6 },
+  join: { capacity: 6, refillPerSec: 0.2 },
+  other: { capacity: 40, refillPerSec: 10 },
+};
+const MAX_SDP_LENGTH = 200_000;
+const SDP_TYPES = new Set(['offer', 'answer', 'pranswer', 'rollback']);
+// How long a removed or declined person stays locked out of that meeting.
+const BLOCK_TTL_MS = 12 * 60 * 60 * 1000;
+
+// WebSocket close codes in the application range.
+export const CLOSE_SESSION_ENDED = 4001;
+export const CLOSE_REPLACED = 4002;
+
+function rateCategory(type) {
+  if (type === 'signal') return 'signal';
+  if (type === 'chat') return 'chat';
+  if (type === 'reaction') return 'reaction';
+  if (type === 'caption') return 'caption';
+  if (type === 'join-room') return 'join';
+  return 'other';
+}
+
+/** Keeps only the fields a browser needs from a relayed WebRTC signal; null if malformed. */
+function sanitizeSignal(data) {
+  if (!data || typeof data !== 'object') return null;
+  if (data.description && typeof data.description === 'object') {
+    const { type, sdp } = data.description;
+    if (!SDP_TYPES.has(type)) return null;
+    if (sdp !== undefined && (typeof sdp !== 'string' || sdp.length > MAX_SDP_LENGTH)) return null;
+    return { description: { type, sdp: sdp ?? '' } };
+  }
+  if (data.candidate && typeof data.candidate === 'object') {
+    const { candidate, sdpMid, sdpMLineIndex, usernameFragment } = data.candidate;
+    if (typeof candidate !== 'string' || candidate.length > 2000) return null;
+    return {
+      candidate: {
+        candidate,
+        sdpMid: typeof sdpMid === 'string' ? sdpMid.slice(0, 64) : null,
+        sdpMLineIndex: Number.isInteger(sdpMLineIndex) ? sdpMLineIndex : null,
+        usernameFragment:
+          typeof usernameFragment === 'string' ? usernameFragment.slice(0, 256) : null,
+      },
+    };
+  }
+  return null;
+}
+
+/**
+ * Removed and declined people are tracked by account when there is one, and
+ * otherwise by their single-use invite link, since reopening that link issues a
+ * new session. Someone on a shared multi-client link can only be tracked by
+ * session: to keep them out, lock the meeting or cancel that link.
+ */
+function blockKey(member) {
+  if (member.userId) return `user:${member.userId}`;
+  if (member.inviteCodeId) return `invite:${member.inviteCodeId}`;
+  return `session:${member.sessionId}`;
+}
 
 function safeSend(ws, payload) {
   if (ws && ws.readyState === 1) {
@@ -15,7 +80,6 @@ function serializeParticipant(p) {
   return {
     peerId: p.peerId,
     name: p.name,
-    email: p.email,
     role: p.role,
     isHost: p.isHost,
     authMethod: p.authMethod,
@@ -23,6 +87,7 @@ function serializeParticipant(p) {
     videoEnabled: p.videoEnabled,
     screenSharing: p.screenSharing,
     handRaised: p.handRaised,
+    recording: Boolean(p.recording),
     joinedAt: p.joinedAt,
   };
 }
@@ -55,7 +120,16 @@ function serializeRoom(room) {
 
 export class SignalingHub {
   constructor(httpServer) {
-    this.rooms = new Map(); // roomId -> { participants: Map, waiting: Map, chatHistory: [], startedAt }
+    // roomId -> { participants: Map, waiting: Map, admitted: Set, chatHistory: [], startedAt }
+    this.rooms = new Map();
+    // roomId -> Map(blockKey -> expiresAt). Kept apart from room state so that a
+    // removal still holds after the room empties out and is started again.
+    this.blocked = new Map();
+    this.socketsBySession = new Map(); // sessionId -> Set<ws>
+
+    // Signing out (or a session expiring or being replaced) ends its live connections too.
+    store.onSessionEnded((session) => this.closeSessionSockets(session.id));
+
     // Disable perMessageDeflate for sub-millisecond SDP/ICE signaling latency
     this.wss = new WebSocketServer({
       noServer: true,
@@ -78,8 +152,14 @@ export class SignalingHub {
       if (origin && host) {
         try {
           const originUrl = new URL(origin);
-          const allowedHosts = new Set([host, 'localhost:5173', '127.0.0.1:5173']);
-          if (!allowedHosts.has(originUrl.host)) {
+          const allowedHosts = new Set([host]);
+          // The Vite dev server proxies /ws from another port; only relevant outside production.
+          if (!config.isProd) {
+            allowedHosts.add('localhost:5173');
+            allowedHosts.add('127.0.0.1:5173');
+          }
+          const allowedOrigins = new Set(config.allowedOrigins);
+          if (!allowedHosts.has(originUrl.host) && !allowedOrigins.has(originUrl.origin)) {
             socket.write('HTTP/1.1 403 Forbidden\r\n\r\n');
             socket.destroy();
             return;
@@ -120,12 +200,28 @@ export class SignalingHub {
     this.heartbeat.unref();
   }
 
+  /** Closes every connection (server shutdown). Clients see a normal drop and try to reconnect. */
+  close() {
+    clearInterval(this.heartbeat);
+    for (const ws of this.wss.clients) {
+      try {
+        ws.close(1001, 'server shutting down');
+      } catch {
+        // ignore
+      }
+    }
+    this.wss.close();
+  }
+
   getOrCreateRoomState(roomId) {
     let state = this.rooms.get(roomId);
     if (!state) {
       state = {
         participants: new Map(),
         waiting: new Map(),
+        // Sessions let in during this meeting; they skip the waiting room when
+        // their connection drops and comes back.
+        admitted: new Set(),
         chatHistory: [],
         startedAt: Date.now(),
       };
@@ -179,15 +275,75 @@ export class SignalingHub {
   endMeeting(roomId, reason = 'The host has ended this meeting.') {
     const state = this.rooms.get(roomId);
     if (!state) return;
-    for (const p of state.participants.values()) {
-      safeSend(p.ws, { type: 'meeting-ended', reason });
-      p.roomId = null;
-    }
-    for (const w of state.waiting.values()) {
-      safeSend(w.ws, { type: 'meeting-ended', reason });
-      w.roomId = null;
+    for (const member of [...state.participants.values(), ...state.waiting.values()]) {
+      safeSend(member.ws, { type: 'meeting-ended', reason });
+      if (member.ws.meta) {
+        member.ws.meta.roomId = null;
+        member.ws.meta.status = 'connected';
+      }
     }
     this.rooms.delete(roomId);
+  }
+
+  closeSessionSockets(sessionId) {
+    const sockets = this.socketsBySession.get(sessionId);
+    if (!sockets) return;
+    for (const ws of Array.from(sockets)) {
+      safeSend(ws, {
+        type: 'session-ended',
+        reason: 'Your session ended. If you opened this meeting in another tab, continue there.',
+      });
+      this.cleanupSocket(ws);
+      try {
+        ws.close(CLOSE_SESSION_ENDED, 'session ended');
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  isBlocked(roomId, sessionLike) {
+    const entries = this.blocked.get(roomId);
+    if (!entries) return false;
+    const key = blockKey(sessionLike);
+    const expiresAt = entries.get(key);
+    if (!expiresAt) return false;
+    if (expiresAt <= Date.now()) {
+      entries.delete(key);
+      if (entries.size === 0) this.blocked.delete(roomId);
+      return false;
+    }
+    return true;
+  }
+
+  block(roomId, sessionLike) {
+    let entries = this.blocked.get(roomId);
+    if (!entries) {
+      entries = new Map();
+      this.blocked.set(roomId, entries);
+    }
+    const now = Date.now();
+    for (const [key, expiresAt] of entries) {
+      if (expiresAt <= now) entries.delete(key);
+    }
+    entries.set(blockKey(sessionLike), now + BLOCK_TTL_MS);
+  }
+
+  /** Disconnects an older connection of the same session without letting it auto-reconnect. */
+  replaceSocket(oldWs) {
+    safeSend(oldWs, {
+      type: 'replaced',
+      reason: 'You joined this meeting from another tab or device.',
+    });
+    try {
+      if (oldWs.meta) {
+        oldWs.meta.roomId = null;
+        oldWs.meta.status = 'connected';
+      }
+      oldWs.close(CLOSE_REPLACED, 'replaced');
+    } catch {
+      // ignore
+    }
   }
 
   admitWaiter(room, state, waiter) {
@@ -197,6 +353,7 @@ export class SignalingHub {
       peerId: waiter.peerId,
       sessionId: waiter.sessionId,
       userId: waiter.userId,
+      inviteCodeId: waiter.inviteCodeId,
       name: waiter.name,
       email: waiter.email,
       role: waiter.role,
@@ -215,6 +372,7 @@ export class SignalingHub {
 
     const existingPeers = Array.from(state.participants.values()).map(serializeParticipant);
     state.participants.set(participant.peerId, participant);
+    state.admitted.add(participant.sessionId);
     waiter.ws.meta.status = 'admitted';
 
     safeSend(participant.ws, {
@@ -258,7 +416,15 @@ export class SignalingHub {
       session,
       roomId: null,
       status: 'connected', // connected | waiting | admitted
+      buckets: new Map(),
     };
+
+    let sockets = this.socketsBySession.get(session.id);
+    if (!sockets) {
+      sockets = new Set();
+      this.socketsBySession.set(session.id, sockets);
+    }
+    sockets.add(ws);
 
     safeSend(ws, { type: 'connected', peerId });
 
@@ -270,16 +436,47 @@ export class SignalingHub {
         return;
       }
       if (!msg || typeof msg.type !== 'string') return;
-      this.handleMessage(ws, msg);
+      if (!this.allowMessage(ws, msg.type)) return;
+      try {
+        this.handleMessage(ws, msg);
+      } catch (err) {
+        console.error('[VaultMeet] Signaling message failed:', err.message);
+      }
     });
 
-    ws.on('close', () => {
+    const onGone = () => {
       this.cleanupSocket(ws);
-    });
+      const set = this.socketsBySession.get(session.id);
+      if (set) {
+        set.delete(ws);
+        if (set.size === 0) this.socketsBySession.delete(session.id);
+      }
+    };
+    ws.on('close', onGone);
+    ws.on('error', onGone);
+  }
 
-    ws.on('error', () => {
-      this.cleanupSocket(ws);
-    });
+  allowMessage(ws, type) {
+    const category = rateCategory(type);
+    let bucket = ws.meta.buckets.get(category);
+    if (!bucket) {
+      bucket = new TokenBucket(RATE_LIMITS[category]);
+      ws.meta.buckets.set(category, bucket);
+    }
+    if (bucket.take()) return true;
+    if (category === 'chat') {
+      const now = Date.now();
+      // Tell the sender once per pause, not once per dropped message.
+      if (now - (ws.meta.lastRateNoticeAt || 0) > 3000) {
+        ws.meta.lastRateNoticeAt = now;
+        safeSend(ws, {
+          type: 'rate-limited',
+          scope: 'chat',
+          reason: 'You are sending messages too quickly. Wait a moment and try again.',
+        });
+      }
+    }
+    return false;
   }
 
   cleanupSocket(ws) {
@@ -313,7 +510,12 @@ export class SignalingHub {
 
     // 1. JOIN ROOM
     if (msg.type === 'join-room') {
-      const room = store.getRoomById(msg.roomId);
+      if (!store.isSessionActive(session.id)) {
+        safeSend(ws, { type: 'session-ended', reason: 'Your session has expired. Please sign in again.' });
+        ws.close(CLOSE_SESSION_ENDED, 'session ended');
+        return;
+      }
+      const room = typeof msg.roomId === 'string' ? store.getRoomById(msg.roomId) : null;
       if (!room) {
         safeSend(ws, { type: 'join-rejected', reason: 'Meeting room not found.' });
         return;
@@ -335,9 +537,23 @@ export class SignalingHub {
         return;
       }
 
-      // If already in another room, clean up
+      const blockIdentity = {
+        userId: session.userId,
+        inviteCodeId: session.inviteCodeId || null,
+        sessionId: session.id,
+      };
+      if (!isHost && this.isBlocked(room.id, blockIdentity)) {
+        safeSend(ws, {
+          type: 'join-rejected',
+          reason: 'The host removed you from this meeting. Ask the host for a new invite link to rejoin.',
+        });
+        return;
+      }
+
+      // If already in a room (this one included), leave it first
       if (ws.meta.roomId) {
         this.cleanupSocket(ws);
+        ws.meta.status = 'connected';
       }
 
       const state = this.getOrCreateRoomState(room.id);
@@ -347,31 +563,38 @@ export class SignalingHub {
         if (oldParticipant.sessionId === session.id && oldPeerId !== peerId) {
           state.participants.delete(oldPeerId);
           this.broadcastToRoom(room.id, { type: 'peer-left', peerId: oldPeerId });
-          try {
-            oldParticipant.ws.meta.roomId = null;
-            oldParticipant.ws.close();
-          } catch {
-            // ignore
-          }
+          this.replaceSocket(oldParticipant.ws);
         }
       }
+      let wasWaiting = false;
       for (const [oldPeerId, oldWaiter] of state.waiting.entries()) {
         if (oldWaiter.sessionId === session.id && oldPeerId !== peerId) {
           state.waiting.delete(oldPeerId);
-          try {
-            oldWaiter.ws.meta.roomId = null;
-            oldWaiter.ws.close();
-          } catch {
-            // ignore
-          }
+          wasWaiting = true;
+          this.replaceSocket(oldWaiter.ws);
         }
       }
 
       const audioEnabled = Boolean(msg.audioEnabled);
       const videoEnabled = Boolean(msg.videoEnabled);
-      ws.meta.roomId = room.id;
 
-      const mustWait = !isHost && room.waitingRoomEnabled && !session.bypassWaitingRoom;
+      const alreadyAdmitted = state.admitted.has(session.id);
+      const mustWait =
+        !isHost && room.waitingRoomEnabled && !session.bypassWaitingRoom && !alreadyAdmitted;
+
+      const isFull = mustWait
+        ? state.waiting.size >= config.maxWaitingPerRoom
+        : state.participants.size >= config.maxParticipantsPerRoom;
+      if (isFull && !isHost) {
+        if (state.participants.size === 0 && state.waiting.size === 0) this.rooms.delete(room.id);
+        safeSend(ws, {
+          type: 'join-rejected',
+          reason: 'This meeting is full. Please let the host know.',
+        });
+        return;
+      }
+
+      ws.meta.roomId = room.id;
 
       if (mustWait) {
         const waiter = {
@@ -379,6 +602,7 @@ export class SignalingHub {
           peerId,
           sessionId: session.id,
           userId: session.userId,
+          inviteCodeId: session.inviteCodeId || null,
           name: session.displayName,
           email: session.email,
           role: session.role,
@@ -397,6 +621,8 @@ export class SignalingHub {
         });
         this.notifyHostsWaitingList(room.id);
 
+        // A reconnect while still waiting is the same request, not a new log entry.
+        if (wasWaiting) return;
         store.addAudit({
           roomId: room.id,
           roomCode: room.code,
@@ -418,6 +644,7 @@ export class SignalingHub {
         peerId,
         sessionId: session.id,
         userId: session.userId,
+        inviteCodeId: session.inviteCodeId || null,
         name: session.displayName,
         email: session.email,
         role: session.role,
@@ -432,6 +659,7 @@ export class SignalingHub {
 
       const existingPeers = Array.from(state.participants.values()).map(serializeParticipant);
       state.participants.set(peerId, participant);
+      state.admitted.add(session.id);
       ws.meta.status = 'admitted';
 
       safeSend(ws, {
@@ -447,10 +675,12 @@ export class SignalingHub {
 
       this.broadcastToRoom(
         room.id,
-        { type: 'peer-joined', participant: serializeParticipant(participant) },
+        { type: 'peer-joined', participant: serializeParticipant(participant), rejoined: alreadyAdmitted },
         peerId
       );
 
+      // A dropped connection coming back is not a new arrival.
+      if (alreadyAdmitted) return;
       store.addAudit({
         roomId: room.id,
         roomCode: room.code,
@@ -462,6 +692,16 @@ export class SignalingHub {
           ? `Host started/joined "${room.title}"`
           : `Joined "${room.title}" directly${session.bypassWaitingRoom ? ' (VIP pre-approved code)' : ''}`,
       });
+      return;
+    }
+
+    // 1.5 LEAVE (deliberate, as opposed to a dropped connection)
+    if (msg.type === 'leave') {
+      // Someone who chooses to leave goes through the waiting room again if
+      // they come back; only an interrupted connection is let straight back in.
+      this.rooms.get(ws.meta.roomId)?.admitted.delete(session.id);
+      this.cleanupSocket(ws);
+      ws.meta.status = 'connected';
       return;
     }
 
@@ -478,10 +718,12 @@ export class SignalingHub {
     if (msg.type === 'signal') {
       const target = state.participants.get(msg.targetPeerId);
       if (!target || target.peerId === peerId) return;
+      const data = sanitizeSignal(msg.data);
+      if (!data) return;
       safeSend(target.ws, {
         type: 'signal',
         fromPeerId: peerId,
-        data: msg.data,
+        data,
       });
       return;
     }
@@ -510,6 +752,32 @@ export class SignalingHub {
         type: 'peer-hand-updated',
         peerId,
         handRaised: self.handRaised,
+      });
+      return;
+    }
+
+    // 4.5 RECORDING NOTICE
+    // Recording happens in the recorder's own browser; this only makes sure
+    // everyone in the meeting (and anyone who joins later) can see it.
+    if (msg.type === 'recording-state') {
+      const active = Boolean(msg.active);
+      if (Boolean(self.recording) === active) return;
+      self.recording = active;
+      this.broadcastToRoom(roomId, {
+        type: 'peer-recording-updated',
+        peerId,
+        name: self.name,
+        recording: active,
+      });
+      store.addAudit({
+        roomId: room.id,
+        roomCode: room.code,
+        event: active ? 'meeting.recording-started' : 'meeting.recording-stopped',
+        actorUserId: self.userId,
+        actorName: self.name,
+        actorRole: self.isHost ? 'host' : 'client',
+        authMethod: self.authMethod,
+        detail: active ? 'Started an audio recording' : 'Stopped the audio recording',
       });
       return;
     }
@@ -579,14 +847,19 @@ export class SignalingHub {
     // 7. HOST MODERATION CONTROLS
     if (!self.isHost) return;
 
-    if (msg.type === 'admit-peer') {
-      const waiter = state.waiting.get(msg.targetPeerId);
-      if (waiter) this.admitWaiter(room, state, waiter);
-      return;
-    }
-
-    if (msg.type === 'admit-all') {
-      for (const waiter of Array.from(state.waiting.values())) {
+    if (msg.type === 'admit-peer' || msg.type === 'admit-all') {
+      const waiters =
+        msg.type === 'admit-all'
+          ? Array.from(state.waiting.values())
+          : [state.waiting.get(msg.targetPeerId)].filter(Boolean);
+      for (const waiter of waiters) {
+        if (state.participants.size >= config.maxParticipantsPerRoom) {
+          safeSend(ws, {
+            type: 'notice',
+            text: `This meeting is full (${config.maxParticipantsPerRoom} participants). Nobody else can be admitted until someone leaves.`,
+          });
+          break;
+        }
         this.admitWaiter(room, state, waiter);
       }
       return;
@@ -596,6 +869,7 @@ export class SignalingHub {
       const waiter = state.waiting.get(msg.targetPeerId);
       if (!waiter) return;
       state.waiting.delete(waiter.peerId);
+      this.block(roomId, waiter);
       waiter.ws.meta.roomId = null;
       waiter.ws.meta.status = 'connected';
       safeSend(waiter.ws, {
@@ -650,6 +924,8 @@ export class SignalingHub {
       const target = state.participants.get(msg.targetPeerId);
       if (!target || target.isHost) return;
       state.participants.delete(target.peerId);
+      state.admitted.delete(target.sessionId);
+      this.block(roomId, target);
       target.ws.meta.roomId = null;
       target.ws.meta.status = 'connected';
       safeSend(target.ws, {

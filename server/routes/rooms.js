@@ -49,7 +49,7 @@ export function createRoomsRouter(signalingHub) {
         const codes = store.getAccessCodesByRoom(room.id);
         const now = Date.now();
         const activeCodes = codes.filter(
-          (c) => !c.revokedAt && !c.redeemedAt && now < c.expiresAt
+          (c) => !c.revokedAt && (c.reusable || !c.redeemedAt) && now < c.expiresAt
         ).length;
         return {
           ...room,
@@ -87,16 +87,9 @@ export function createRoomsRouter(signalingHub) {
       });
     }
 
-    // Authenticated client account: show available rooms directory summary (if demo) or allow joining by ID
-    const rooms = store.getAllRoomsPublicSummary().map((room) => {
-      const stats = signalingHub.getRoomStats(room.id);
-      return {
-        ...room,
-        participantCount: stats.participantCount,
-        isLive: stats.participantCount > 0,
-      };
-    });
-    return res.json({ rooms, auditLogs: [] });
+    // A client account has no rooms of its own and is not shown anyone else's:
+    // it joins with a Meeting ID or an invite link.
+    return res.json({ rooms: [], auditLogs: [] });
   });
 
   // Create a new room (host only)

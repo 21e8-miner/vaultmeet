@@ -8,8 +8,10 @@ export interface SignalPayload {
 
 interface PeerEntry {
   pc: RTCPeerConnection;
-  audioTransceiver: RTCRtpTransceiver;
-  videoTransceiver: RTCRtpTransceiver;
+  // Null on the answering side until the first offer arrives (see ensurePeer).
+  audioTransceiver: RTCRtpTransceiver | null;
+  videoTransceiver: RTCRtpTransceiver | null;
+  offerFallbackTimer: number | null;
   remoteStream: MediaStream;
   pendingCandidates: RTCIceCandidateInit[];
   makingOffer: boolean;
@@ -33,8 +35,12 @@ function pickPreferredVideoCodecs(): RTCRtpCodec[] | null {
   }
 }
 
+// How long the answering side waits for the first offer before offering itself.
+const OFFER_FALLBACK_MS = 4000;
+
 /**
  * High-performance Perfect-Negotiation WebRTC mesh:
+ * - One audio and one video m-line per peer pair, negotiated in a single offer/answer
  * - Pre-gathered ICE pool + max-bundle + early ICE candidate buffering
  * - Preferred VP9/H264/AV1 video codecs
  * - Adaptive HD bitrates with automatic congestion step-down & recovery
@@ -54,6 +60,9 @@ export class WebRTCMesh {
   private qualityPreset: VideoQualityPreset = 'auto';
   private isScreenSharing = false;
   private preferredCodecs: RTCRtpCodec[] | null;
+  // Audio and video are sent under one stream id so the receiving browser
+  // keeps them in the same sync group (lip sync), whichever tracks are swapped in.
+  private syncStream = new MediaStream();
 
   // Automatic congestion adaptation state (when qualityPreset === 'auto')
   private congestionScale = 1.0;
@@ -107,8 +116,8 @@ export class WebRTCMesh {
 
   private async tunePeerSenders(entry: PeerEntry) {
     try {
-      const aSender = entry.audioTransceiver.sender;
-      if (aSender.track) {
+      const aSender = entry.audioTransceiver?.sender;
+      if (aSender?.track) {
         const params = aSender.getParameters();
         if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
         params.encodings[0].maxBitrate = 96_000;
@@ -119,8 +128,8 @@ export class WebRTCMesh {
     }
 
     try {
-      const vSender = entry.videoTransceiver.sender;
-      if (vSender.track) {
+      const vSender = entry.videoTransceiver?.sender;
+      if (vSender?.track) {
         const params = vSender.getParameters();
         if (!params.encodings || params.encodings.length === 0) params.encodings = [{}];
         params.encodings[0].maxBitrate = this.getTargetVideoBitrate();
@@ -143,6 +152,81 @@ export class WebRTCMesh {
     await Promise.all(Array.from(this.peers.values()).map((e) => this.tunePeerSenders(e)));
   }
 
+  private applyVideoCodecPreferences(transceiver: RTCRtpTransceiver) {
+    if (this.preferredCodecs && typeof transceiver.setCodecPreferences === 'function') {
+      try {
+        transceiver.setCodecPreferences(this.preferredCodecs);
+      } catch {
+        // ignore
+      }
+    }
+  }
+
+  /** Adds this side's own audio + video transceivers, which makes it the one that offers. */
+  private createLocalTransceivers(entry: PeerEntry) {
+    if (entry.offerFallbackTimer !== null) {
+      window.clearTimeout(entry.offerFallbackTimer);
+      entry.offerFallbackTimer = null;
+    }
+    const { pc } = entry;
+    const streams = [this.syncStream];
+    if (!entry.audioTransceiver) {
+      entry.audioTransceiver = this.currentAudioTrack
+        ? pc.addTransceiver(this.currentAudioTrack, { direction: 'sendrecv', streams })
+        : pc.addTransceiver('audio', { direction: 'recvonly', streams });
+    }
+    if (!entry.videoTransceiver) {
+      entry.videoTransceiver = this.currentVideoTrack
+        ? pc.addTransceiver(this.currentVideoTrack, { direction: 'sendrecv', streams })
+        : pc.addTransceiver('video', { direction: 'recvonly', streams });
+      this.applyVideoCodecPreferences(entry.videoTransceiver);
+    }
+  }
+
+  /**
+   * Answering side: send on the transceivers the remote offer just created,
+   * instead of adding a second pair. (Transceivers made with addTransceiver()
+   * are never matched to an incoming offer's m-lines, so adding our own up
+   * front would double the m-lines and need a second negotiation round.)
+   */
+  private async adoptOfferedTransceivers(entry: PeerEntry) {
+    if (entry.audioTransceiver && entry.videoTransceiver) return;
+    if (entry.offerFallbackTimer !== null) {
+      window.clearTimeout(entry.offerFallbackTimer);
+      entry.offerFallbackTimer = null;
+    }
+
+    const attach = async (transceiver: RTCRtpTransceiver, track: MediaStreamTrack | null) => {
+      transceiver.direction = track ? 'sendrecv' : 'recvonly';
+      try {
+        transceiver.sender.setStreams?.(this.syncStream);
+      } catch {
+        // older browsers: audio and video still flow, just without a shared stream id
+      }
+      await transceiver.sender.replaceTrack(track);
+    };
+
+    const pending: Promise<void>[] = [];
+    for (const transceiver of entry.pc.getTransceivers()) {
+      if (transceiver.currentDirection === 'stopped') continue;
+      const kind = transceiver.receiver.track.kind;
+      if (kind === 'audio' && !entry.audioTransceiver) {
+        entry.audioTransceiver = transceiver;
+        pending.push(attach(transceiver, this.currentAudioTrack));
+      } else if (kind === 'video' && !entry.videoTransceiver) {
+        entry.videoTransceiver = transceiver;
+        this.applyVideoCodecPreferences(transceiver);
+        pending.push(attach(transceiver, this.currentVideoTrack));
+      }
+    }
+    await Promise.all(pending);
+
+    // The offer did not carry one of the two kinds: add it ourselves (renegotiates).
+    if (!entry.audioTransceiver || !entry.videoTransceiver) {
+      this.createLocalTransceivers(entry);
+    }
+  }
+
   private ensurePeer(remotePeerId: string): PeerEntry {
     const existing = this.peers.get(remotePeerId);
     if (existing) return existing;
@@ -157,26 +241,11 @@ export class WebRTCMesh {
     const remoteStream = new MediaStream();
     const polite = this.selfPeerId < remotePeerId;
 
-    const audioTransceiver = this.currentAudioTrack
-      ? pc.addTransceiver(this.currentAudioTrack, { direction: 'sendrecv' })
-      : pc.addTransceiver('audio', { direction: 'recvonly' });
-
-    const videoTransceiver = this.currentVideoTrack
-      ? pc.addTransceiver(this.currentVideoTrack, { direction: 'sendrecv' })
-      : pc.addTransceiver('video', { direction: 'recvonly' });
-
-    if (this.preferredCodecs && typeof videoTransceiver.setCodecPreferences === 'function') {
-      try {
-        videoTransceiver.setCodecPreferences(this.preferredCodecs);
-      } catch {
-        // ignore
-      }
-    }
-
     const entry: PeerEntry = {
       pc,
-      audioTransceiver,
-      videoTransceiver,
+      audioTransceiver: null,
+      videoTransceiver: null,
+      offerFallbackTimer: null,
       remoteStream,
       pendingCandidates: [],
       makingOffer: false,
@@ -185,6 +254,21 @@ export class WebRTCMesh {
       polite,
     };
     this.peers.set(remotePeerId, entry);
+
+    // Exactly one side makes the first offer (the "impolite" one, decided by
+    // peer id on both ends), so the pair connects in one round with no glare.
+    // The other side answers on the offered transceivers. If no offer shows up
+    // (a lost message, an older client), it stops waiting and offers itself.
+    if (!polite) {
+      this.createLocalTransceivers(entry);
+    } else {
+      entry.offerFallbackTimer = window.setTimeout(() => {
+        entry.offerFallbackTimer = null;
+        if (this.peers.get(remotePeerId) === entry && pc.signalingState !== 'closed') {
+          this.createLocalTransceivers(entry);
+        }
+      }, OFFER_FALLBACK_MS);
+    }
 
     pc.ontrack = (event) => {
       const track = event.track;
@@ -276,6 +360,7 @@ export class WebRTCMesh {
         await this.flushPendingCandidates(entry);
 
         if (description.type === 'offer') {
+          await this.adoptOfferedTransceivers(entry);
           await pc.setLocalDescription();
           if (pc.localDescription) {
             this.sendSignal(fromPeerId, { description: pc.localDescription.toJSON() });
@@ -302,11 +387,13 @@ export class WebRTCMesh {
   async replaceAudioTrack(track: MediaStreamTrack | null) {
     this.currentAudioTrack = track;
     for (const entry of this.peers.values()) {
+      const transceiver = entry.audioTransceiver;
+      if (!transceiver) continue; // not negotiated yet; picked up from currentAudioTrack when it is
       try {
-        await entry.audioTransceiver.sender.replaceTrack(track);
+        await transceiver.sender.replaceTrack(track);
         const nextDir: RTCRtpTransceiverDirection = track ? 'sendrecv' : 'recvonly';
-        if (entry.audioTransceiver.direction !== nextDir) {
-          entry.audioTransceiver.direction = nextDir;
+        if (transceiver.direction !== nextDir) {
+          transceiver.direction = nextDir;
         }
         await this.tunePeerSenders(entry);
       } catch (err) {
@@ -326,11 +413,13 @@ export class WebRTCMesh {
       }
     }
     for (const entry of this.peers.values()) {
+      const transceiver = entry.videoTransceiver;
+      if (!transceiver) continue; // not negotiated yet; picked up from currentVideoTrack when it is
       try {
-        await entry.videoTransceiver.sender.replaceTrack(track);
+        await transceiver.sender.replaceTrack(track);
         const nextDir: RTCRtpTransceiverDirection = track ? 'sendrecv' : 'recvonly';
-        if (entry.videoTransceiver.direction !== nextDir) {
-          entry.videoTransceiver.direction = nextDir;
+        if (transceiver.direction !== nextDir) {
+          transceiver.direction = nextDir;
         }
         await this.tunePeerSenders(entry);
       } catch (err) {
@@ -438,6 +527,10 @@ export class WebRTCMesh {
   removePeer(remotePeerId: string) {
     const entry = this.peers.get(remotePeerId);
     if (!entry) return;
+    if (entry.offerFallbackTimer !== null) {
+      window.clearTimeout(entry.offerFallbackTimer);
+      entry.offerFallbackTimer = null;
+    }
     try {
       entry.pc.close();
     } catch {

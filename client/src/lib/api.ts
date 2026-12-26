@@ -35,9 +35,21 @@ async function request<T>(url: string, options: RequestInit = {}): Promise<T> {
   return data as T;
 }
 
+/** Sign-in responses carry the session's ICE servers (including any TURN credentials). */
+interface AuthResult {
+  authenticated: boolean;
+  session: SessionInfo;
+  iceServers?: RTCIceServer[];
+}
+
 export const api = {
   getConfig: () =>
-    request<{ iceServers: RTCIceServer[]; demoMode: boolean; encryption: string }>('/api/config'),
+    request<{
+      iceServers: RTCIceServer[];
+      demoMode: boolean;
+      allowSignup: boolean;
+      encryption: string;
+    }>('/api/config'),
 
   getMe: () =>
     request<{
@@ -45,17 +57,18 @@ export const api = {
       session: SessionInfo | null;
       allowedRoom?: RoomSummary | null;
       demoMode: boolean;
+      allowSignup?: boolean;
       iceServers?: RTCIceServer[];
     }>('/api/auth/me'),
 
   login: (email: string, password: string) =>
-    request<{ authenticated: boolean; session: SessionInfo }>('/api/auth/login', {
+    request<AuthResult>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     }),
 
   register: (payload: { name: string; email: string; password: string; role: 'host' | 'client' }) =>
-    request<{ authenticated: boolean; session: SessionInfo }>('/api/auth/register', {
+    request<AuthResult>('/api/auth/register', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
@@ -71,7 +84,7 @@ export const api = {
     }>(`/api/auth/invite/${encodeURIComponent(code)}`),
 
   redeemCode: (payload: { code: string; displayName: string; email?: string }) =>
-    request<{ authenticated: boolean; session: SessionInfo; room: RoomSummary }>(
+    request<AuthResult & { room: RoomSummary }>(
       '/api/auth/redeem-code',
       {
         method: 'POST',

@@ -7,6 +7,7 @@ interface AuthContextValue {
   session: SessionInfo | null;
   allowedRoom: RoomSummary | null;
   demoMode: boolean;
+  allowSignup: boolean;
   iceServers: RTCIceServer[];
   setIceServers: (servers: RTCIceServer[]) => void;
   refresh: () => Promise<void>;
@@ -31,7 +32,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [loading, setLoading] = useState(true);
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [allowedRoom, setAllowedRoom] = useState<RoomSummary | null>(null);
-  const [demoMode, setDemoMode] = useState(true);
+  // Both stay off until the server says otherwise, so a production site never
+  // flashes a demo sign-in or a sign-up form it would refuse.
+  const [demoMode, setDemoMode] = useState(false);
+  const [allowSignup, setAllowSignup] = useState(false);
   const [iceServers, setIceServers] = useState<RTCIceServer[]>([
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
@@ -45,6 +49,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setSession(me.authenticated ? me.session : null);
       setAllowedRoom(me.allowedRoom || null);
       setDemoMode(me.demoMode);
+      setAllowSignup(Boolean(me.allowSignup));
       if (me.iceServers?.length) setIceServers(me.iceServers);
     } catch {
       setSession(null);
@@ -62,13 +67,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       new URLSearchParams(window.location.search).has('invite');
     if (isDirectInvite) {
       setLoading(false);
-      return;
+      // Still learn the site's settings in the background (for the sign-in page
+      // shown if the visitor backs out), without touching session or ICE state
+      // that the invite flow is about to set.
+      let active = true;
+      api
+        .getConfig()
+        .then((cfg) => {
+          if (!active) return;
+          setDemoMode(cfg.demoMode);
+          setAllowSignup(Boolean(cfg.allowSignup));
+        })
+        .catch(() => {});
+      return () => {
+        active = false;
+      };
     }
     refresh();
   }, [refresh]);
 
   const login = useCallback(async (email: string, password: string) => {
     const res = await api.login(email, password);
+    if (res.iceServers?.length) setIceServers(res.iceServers);
     setSession(res.session);
     setAllowedRoom(null);
     return res.session;
@@ -77,6 +97,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const register = useCallback(
     async (payload: { name: string; email: string; password: string; role: 'host' | 'client' }) => {
       const res = await api.register(payload);
+      if (res.iceServers?.length) setIceServers(res.iceServers);
       setSession(res.session);
       setAllowedRoom(null);
       return res.session;
@@ -87,6 +108,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const redeemCode = useCallback(
     async (payload: { code: string; displayName: string; email?: string }) => {
       const res = await api.redeemCode(payload);
+      if (res.iceServers?.length) setIceServers(res.iceServers);
       setSession(res.session);
       setAllowedRoom(res.room);
       return { session: res.session, room: res.room };
@@ -107,6 +129,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         session,
         allowedRoom,
         demoMode,
+        allowSignup,
         iceServers,
         setIceServers,
         refresh,
