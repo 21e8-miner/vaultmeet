@@ -6,6 +6,7 @@ import {
   clearSessionCookie,
   getClientIp,
   normalizeAccessCode,
+  resolvePublicUrl,
   sanitizeText,
   setSessionCookie,
   validateEmail,
@@ -59,12 +60,14 @@ export function createAuthRouter() {
   const router = Router();
 
   router.get('/me', (req, res) => {
+    const publicUrl = resolvePublicUrl(req);
     if (!req.session) {
       return res.json({
         authenticated: false,
         session: null,
         demoMode: config.demoMode,
         iceServers: config.iceServers,
+        publicUrl,
       });
     }
     let allowedRoom = null;
@@ -87,6 +90,7 @@ export function createAuthRouter() {
       allowedRoom,
       demoMode: config.demoMode,
       iceServers: config.iceServers,
+      publicUrl,
     });
   });
 
@@ -140,6 +144,7 @@ export function createAuthRouter() {
     return res.status(201).json({
       authenticated: true,
       session: serializeSession(session),
+      publicUrl: resolvePublicUrl(req),
     });
   });
 
@@ -191,6 +196,7 @@ export function createAuthRouter() {
     return res.json({
       authenticated: true,
       session: serializeSession(session),
+      publicUrl: resolvePublicUrl(req),
     });
   });
 

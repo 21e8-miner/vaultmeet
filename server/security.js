@@ -102,7 +102,24 @@ export function isHttpsRequest(req) {
   if (req.secure) return true;
   const proto = req.headers['x-forwarded-proto'];
   if (typeof proto === 'string' && proto.split(',')[0].trim() === 'https') return true;
+  if (req.headers['cf-visitor'] && String(req.headers['cf-visitor']).includes('"https"')) {
+    return true;
+  }
   return false;
+}
+
+export function resolvePublicUrl(req = null) {
+  if (process.env.PUBLIC_URL) {
+    return process.env.PUBLIC_URL.replace(/\/+$/, '');
+  }
+  if (req?.headers?.host) {
+    const host = String(req.headers.host);
+    if (!/^(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(host)) {
+      const proto = isHttpsRequest(req) ? 'https' : 'http';
+      return `${proto}://${host}`;
+    }
+  }
+  return null;
 }
 
 export function setSessionCookie(res, req, token, maxAgeMs) {
@@ -183,9 +200,16 @@ export class SlidingRateLimiter {
 }
 
 export function getClientIp(req) {
+  const remote = req.socket?.remoteAddress || '';
+  const isLoopback =
+    remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
+  // Trust cf-connecting-ip when request arrives via local cloudflared loopback daemon
+  if ((isLoopback || config.trustProxy) && typeof req.headers['cf-connecting-ip'] === 'string') {
+    return req.headers['cf-connecting-ip'].trim();
+  }
   const forwarded = req.headers['x-forwarded-for'];
   if (config.trustProxy && typeof forwarded === 'string') {
     return forwarded.split(',')[0].trim();
   }
-  return req.socket?.remoteAddress || 'unknown';
+  return remote || 'unknown';
 }

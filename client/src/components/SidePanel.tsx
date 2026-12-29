@@ -1,8 +1,11 @@
-import React, { useEffect, useRef, useState } from 'react';
+import React, { useEffect, useId, useRef, useState } from 'react';
 import {
+  Download,
+  FileText,
   Hand,
   Mic,
   MicOff,
+  Paperclip,
   Send,
   UserPlus,
   UserX,
@@ -22,14 +25,17 @@ interface SidePanelProps {
   isHost: boolean;
   participants: Participant[];
   waiting: WaitingGuest[];
+  waitingMessage: string | null;
   messages: ChatMessage[];
   onAdmitPeer: (peerId: string) => void;
   onAdmitAll: () => void;
   onDenyPeer: (peerId: string) => void;
+  onSendWaitingMessage: (text: string) => void;
   onMutePeer: (peerId: string) => void;
   onMuteAll: () => void;
   onRemovePeer: (peerId: string) => void;
   onSendChat: (text: string, toPeerId: string | null) => void;
+  onUploadFile: (file: File, toPeerId: string | null) => Promise<void>;
   onOpenAccessCodes: () => void;
 }
 
@@ -37,11 +43,14 @@ function formatTime(ts: number): string {
   return new Date(ts).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
 }
 
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${Math.round(bytes / 102.4) / 10} KB`;
+  return `${Math.round((bytes / (1024 * 1024)) * 10) / 10} MB`;
+}
+
 const URL_SPLIT_REGEX = /(https?:\/\/[^\s<>"']+)/gi;
 
-/**
- * Safely renders clickable https:// and http:// links inside chat messages without innerHTML.
- */
 function renderChatTextWithLinks(text: string): React.ReactNode {
   const parts = text.split(URL_SPLIT_REGEX);
   if (parts.length === 1) return text;
@@ -76,19 +85,30 @@ export const SidePanel = React.memo(function SidePanel({
   isHost,
   participants,
   waiting,
+  waitingMessage,
   messages,
   onAdmitPeer,
   onAdmitAll,
   onDenyPeer,
+  onSendWaitingMessage,
   onMutePeer,
   onMuteAll,
   onRemovePeer,
   onSendChat,
+  onUploadFile,
   onOpenAccessCodes,
 }: SidePanelProps) {
+  const fileInputId = useId();
   const [chatText, setChatText] = useState('');
+  const [waitingNoteText, setWaitingNoteText] = useState(waitingMessage || '');
   const [recipientPeerId, setRecipientPeerId] = useState<string>('');
+  const [uploading, setUploading] = useState(false);
+  const [dragActive, setDragActive] = useState(false);
   const chatBottomRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    setWaitingNoteText(waitingMessage || '');
+  }, [waitingMessage]);
 
   useEffect(() => {
     if (activeTab === 'chat') {
@@ -111,6 +131,26 @@ export const SidePanel = React.memo(function SidePanel({
     setChatText('');
   };
 
+  const handleFileChosen = async (file: File | undefined | null) => {
+    if (!file || !canChat || uploading) return;
+    setUploading(true);
+    try {
+      await onUploadFile(file, recipientPeerId || null);
+    } finally {
+      setUploading(false);
+    }
+  };
+
+  const handleDrop = (e: React.DragEvent) => {
+    e.preventDefault();
+    setDragActive(false);
+    if (!canChat) return;
+    const dropped = e.dataTransfer?.files?.[0];
+    if (dropped) {
+      handleFileChosen(dropped);
+    }
+  };
+
   return (
     <aside className="w-80 shrink-0 h-full bg-[#181b24] border-l border-white/[0.07] flex flex-col">
       <div className="px-4 h-12 border-b border-white/[0.07] flex items-center justify-between">
@@ -131,7 +171,7 @@ export const SidePanel = React.memo(function SidePanel({
       {activeTab === 'participants' && (
         <div className="flex-1 flex flex-col min-h-0">
           {isHost && waiting.length > 0 && (
-            <div className="p-3 bg-amber-500/10 border-b border-amber-500/20 space-y-2">
+            <div className="p-3 bg-amber-500/10 border-b border-amber-500/20 space-y-2.5">
               <div className="flex items-center justify-between text-xs">
                 <span className="font-semibold text-amber-300">
                   Waiting Room ({waiting.length})
@@ -168,6 +208,31 @@ export const SidePanel = React.memo(function SidePanel({
                   </div>
                 </div>
               ))}
+
+              {/* Quick Host Note to Waiting Clients */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  onSendWaitingMessage(waitingNoteText.trim());
+                }}
+                className="flex items-center gap-1.5 pt-0.5"
+              >
+                <input
+                  type="text"
+                  aria-label="Message waiting room"
+                  maxLength={160}
+                  value={waitingNoteText}
+                  onChange={(e) => setWaitingNoteText(e.target.value)}
+                  placeholder="Note to waiting guests (e.g. 2 mins)…"
+                  className="flex-1 px-2.5 py-1.5 rounded-lg bg-[#0f1117] border border-white/10 text-[11px] text-white placeholder-slate-500 focus:outline-none focus:border-[#2d8cff]"
+                />
+                <button
+                  type="submit"
+                  className="px-2.5 py-1.5 rounded-lg bg-white/10 hover:bg-white/15 text-[11px] font-medium text-white cursor-pointer"
+                >
+                  Send
+                </button>
+              </form>
             </div>
           )}
 
@@ -257,13 +322,28 @@ export const SidePanel = React.memo(function SidePanel({
         </div>
       )}
 
-      {/* CHAT */}
+      {/* CHAT (with Paperclip + Drag-and-Drop Ephemeral File Sharing) */}
       {activeTab === 'chat' && (
-        <div className="flex-1 flex flex-col min-h-0">
+        <div
+          onDragOver={(e) => {
+            if (!canChat) return;
+            e.preventDefault();
+            setDragActive(true);
+          }}
+          onDragLeave={() => setDragActive(false)}
+          onDrop={handleDrop}
+          className="relative flex-1 flex flex-col min-h-0"
+        >
+          {dragActive && (
+            <div className="pointer-events-none absolute inset-2 z-20 rounded-xl bg-[#2d8cff]/15 border-2 border-dashed border-[#2d8cff] flex items-center justify-center text-xs font-semibold text-white backdrop-blur-xs">
+              Drop file to share in chat (max 10 MB)
+            </div>
+          )}
+
           <div className="flex-1 overflow-y-auto p-3.5 space-y-3">
             {messages.length === 0 ? (
               <div className="h-full flex items-center justify-center text-xs text-slate-500 text-center px-6">
-                Messages and links sent here are visible to people in this meeting.
+                Messages, links, and files shared here are visible only during this meeting.
               </div>
             ) : (
               messages.map((m) => {
@@ -284,17 +364,65 @@ export const SidePanel = React.memo(function SidePanel({
                       )}{' '}
                       · {formatTime(m.timestamp)}
                     </div>
-                    <div
-                      className={`max-w-[85%] px-3 py-2 rounded-2xl text-xs leading-relaxed break-words ${
-                        m.isDirect
-                          ? 'bg-purple-500/20 text-purple-100'
-                          : isMine
-                            ? 'bg-[#2d8cff] text-white'
-                            : 'bg-[#242938] text-slate-100'
-                      }`}
-                    >
-                      {renderChatTextWithLinks(m.text)}
-                    </div>
+
+                    {m.attachment ? (
+                      <div
+                        className={`max-w-[88%] p-2.5 rounded-2xl text-xs space-y-2 ${
+                          m.isDirect
+                            ? 'bg-purple-500/20 text-purple-100 border border-purple-500/30'
+                            : isMine
+                              ? 'bg-[#2d8cff]/20 text-white border border-[#2d8cff]/40'
+                              : 'bg-[#242938] text-slate-100 border border-white/[0.06]'
+                        }`}
+                      >
+                        {m.attachment.isImage && (
+                          <a
+                            href={m.attachment.url}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="block rounded-xl overflow-hidden bg-black/40"
+                          >
+                            <img
+                              src={m.attachment.url}
+                              alt={m.attachment.name}
+                              loading="lazy"
+                              className="max-h-44 w-auto object-contain mx-auto"
+                            />
+                          </a>
+                        )}
+                        <div className="flex items-center justify-between gap-2.5">
+                          <div className="min-w-0 flex items-center gap-2">
+                            <FileText className="w-4 h-4 text-[#7ab8ff] shrink-0" aria-hidden="true" />
+                            <div className="min-w-0">
+                              <div className="font-medium truncate">{m.attachment.name}</div>
+                              <div className="text-[10px] text-slate-400">
+                                {formatBytes(m.attachment.size)}
+                              </div>
+                            </div>
+                          </div>
+                          <a
+                            href={`${m.attachment.url}?download=1`}
+                            download={m.attachment.name}
+                            aria-label={`Download ${m.attachment.name}`}
+                            className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white shrink-0 transition"
+                          >
+                            <Download className="w-3.5 h-3.5" aria-hidden="true" />
+                          </a>
+                        </div>
+                      </div>
+                    ) : (
+                      <div
+                        className={`max-w-[85%] px-3 py-2 rounded-2xl text-xs leading-relaxed break-words ${
+                          m.isDirect
+                            ? 'bg-purple-500/20 text-purple-100'
+                            : isMine
+                              ? 'bg-[#2d8cff] text-white'
+                              : 'bg-[#242938] text-slate-100'
+                        }`}
+                      >
+                        {renderChatTextWithLinks(m.text)}
+                      </div>
+                    )}
                   </div>
                 );
               })
@@ -326,20 +454,42 @@ export const SidePanel = React.memo(function SidePanel({
             )}
 
             {canChat ? (
-              <div className="flex items-center gap-2">
+              <div className="flex items-center gap-1.5">
+                <input
+                  id={fileInputId}
+                  type="file"
+                  disabled={uploading}
+                  onChange={(e) => {
+                    const chosen = e.target.files?.[0];
+                    e.target.value = '';
+                    handleFileChosen(chosen);
+                  }}
+                  className="visually-hidden"
+                />
+                <label
+                  htmlFor={fileInputId}
+                  title="Share file or image (max 10 MB)"
+                  className={`p-2 rounded-xl bg-white/[0.06] hover:bg-white/[0.12] text-slate-300 hover:text-white transition cursor-pointer shrink-0 ${
+                    uploading ? 'opacity-40 pointer-events-none' : ''
+                  }`}
+                >
+                  <Paperclip className="w-4 h-4" aria-hidden="true" />
+                  <span className="visually-hidden">Attach file</span>
+                </label>
+
                 <input
                   type="text"
                   aria-label="Chat message"
                   value={chatText}
                   onChange={(e) => setChatText(e.target.value)}
-                  placeholder="Type message or paste link…"
-                  className="flex-1 px-3 py-2 rounded-xl bg-[#0f1117] border border-white/10 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-[#2d8cff]"
+                  placeholder={uploading ? 'Sharing file…' : 'Type message or drop file…'}
+                  className="flex-1 min-w-0 px-3 py-2 rounded-xl bg-[#0f1117] border border-white/10 text-xs text-white placeholder-slate-500 focus:outline-none focus:border-[#2d8cff]"
                 />
                 <button
                   type="submit"
                   aria-label="Send message"
                   disabled={!chatText.trim()}
-                  className="p-2 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] disabled:opacity-40 text-white cursor-pointer"
+                  className="p-2 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] disabled:opacity-40 text-white cursor-pointer shrink-0"
                 >
                   <Send className="w-4 h-4" aria-hidden="true" />
                 </button>

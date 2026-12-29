@@ -1,12 +1,15 @@
-import { Router } from 'express';
+import express, { Router } from 'express';
 import { store } from '../store.js';
 import {
   generateOneTimeCode,
   normalizeRoomCode,
+  resolvePublicUrl,
   sanitizeText,
   validateEmail,
 } from '../security.js';
 import { requireAuth, requireHost } from './auth.js';
+
+const SAFE_INLINE_IMAGES = new Set(['image/png', 'image/jpeg', 'image/webp', 'image/gif']);
 
 function formatCodeStatus(codeRecord) {
   const now = Date.now();
@@ -248,8 +251,11 @@ export function createRoomsRouter(signalingHub) {
       createdBy: req.session.displayName,
     });
 
+    const publicUrl = resolvePublicUrl(req);
     return res.status(201).json({
       rawCode,
+      publicUrl,
+      inviteUrl: publicUrl ? `${publicUrl}/join/${encodeURIComponent(rawCode)}` : null,
       code: formatCodeStatus(record),
     });
   });
@@ -277,6 +283,102 @@ export function createRoomsRouter(signalingHub) {
       return res.status(403).json({ error: 'Access denied.' });
     }
     return res.json({ auditLogs: store.getAuditLogs({ roomId: room.id, limit: 60 }) });
+  });
+
+  // Ephemeral in-memory file upload for active meeting chat (wiped automatically when meeting ends)
+  router.post(
+    '/:roomId/files',
+    express.raw({ type: '*/*', limit: '10mb' }),
+    (req, res) => {
+      const room = store.getRoomById(req.params.roomId);
+      if (!room) return res.status(404).json({ error: 'Meeting not found.' });
+
+      const isHost = req.session.role === 'host' && req.session.userId === room.hostId;
+      if (!room.allowChat && !isHost) {
+        return res.status(403).json({ error: 'Chat & file sharing are disabled by the host.' });
+      }
+
+      const participant = signalingHub.findAdmittedParticipantBySession(room.id, req.session.id);
+      if (!participant) {
+        return res.status(403).json({ error: 'Join the meeting before sharing files.' });
+      }
+
+      const buffer = Buffer.isBuffer(req.body) ? req.body : null;
+      if (!buffer || buffer.length === 0) {
+        return res.status(400).json({ error: 'Empty file upload.' });
+      }
+      if (buffer.length > 10 * 1024 * 1024) {
+        return res.status(413).json({ error: 'Files must be 10 MB or smaller.' });
+      }
+
+      let rawName = 'Shared-File';
+      try {
+        rawName = decodeURIComponent(req.get('x-file-name') || 'Shared-File');
+      } catch {
+        rawName = req.get('x-file-name') || 'Shared-File';
+      }
+      const safeName = sanitizeText(rawName, 120).replace(/[/\\?%*:|"<>]/g, '_') || 'Shared-File';
+      const mimeType = sanitizeText(req.get('x-file-type') || 'application/octet-stream', 80).toLowerCase();
+      const toPeerId = sanitizeText(req.get('x-to-peer-id') || '', 64) || null;
+
+      const message = signalingHub.shareEphemeralFile(room.id, participant, {
+        name: safeName,
+        mimeType,
+        buffer,
+        toPeerId,
+      });
+
+      if (!message) {
+        return res.status(400).json({ error: 'Unable to share file in this room.' });
+      }
+
+      return res.status(201).json({ ok: true, attachment: message.attachment });
+    }
+  );
+
+  // Download or preview an ephemeral meeting file (strictly scoped to authenticated room members)
+  router.get('/:roomId/files/:fileId', (req, res) => {
+    const room = store.getRoomById(req.params.roomId);
+    if (!room) return res.status(404).json({ error: 'Meeting not found.' });
+
+    const isHost = req.session.role === 'host' && req.session.userId === room.hostId;
+    const admittedPeer = signalingHub.findAdmittedParticipantBySession(room.id, req.session.id);
+    const isAdmitted = Boolean(admittedPeer);
+    const hasRoomToken =
+      req.session.authMethod === 'one-time-code' && req.session.allowedRoomId === room.id;
+
+    if (!isHost && !isAdmitted && !hasRoomToken) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+
+    const file = signalingHub.getEphemeralFile(room.id, req.params.fileId);
+    if (!file) {
+      return res.status(404).json({ error: 'File expired or meeting ended.' });
+    }
+    if (file.allowedPeerIds && (!admittedPeer || !file.allowedPeerIds.has(admittedPeer.peerId))) {
+      return res.status(403).json({ error: 'This private file was shared with another participant.' });
+    }
+
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('Cache-Control', 'private, max-age=3600');
+
+    const isSafeInlineImage =
+      SAFE_INLINE_IMAGES.has(file.mimeType) && req.query.download !== '1';
+
+    if (isSafeInlineImage) {
+      res.setHeader('Content-Security-Policy', "default-src 'none'; img-src 'self'");
+      res.setHeader('Content-Type', file.mimeType);
+      res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(file.name)}"`);
+    } else {
+      res.setHeader('Content-Security-Policy', 'sandbox');
+      res.setHeader('Content-Type', 'application/octet-stream');
+      res.setHeader(
+        'Content-Disposition',
+        `attachment; filename="${file.name.replace(/"/g, '')}"; filename*=UTF-8''${encodeURIComponent(file.name)}`
+      );
+    }
+    res.setHeader('Content-Length', file.size);
+    return res.end(file.buffer);
   });
 
   return router;

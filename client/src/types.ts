@@ -84,6 +84,15 @@ export interface WaitingGuest {
   requestedAt: number;
 }
 
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  mimeType: string;
+  size: number;
+  isImage: boolean;
+  url: string;
+}
+
 export interface ChatMessage {
   id: string;
   senderPeerId: string;
@@ -91,6 +100,7 @@ export interface ChatMessage {
   senderRole: UserRole;
   authMethod: AuthMethod;
   text: string;
+  attachment?: ChatAttachment;
   isDirect: boolean;
   toPeerId: string | null;
   toName: string | null;

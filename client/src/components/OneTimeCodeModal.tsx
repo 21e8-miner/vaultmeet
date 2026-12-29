@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useId, useState } from 'react';
-import { Check, ChevronDown, Link2, X } from 'lucide-react';
+import { Check, ChevronDown, Link2, Mail, X } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import type { AccessCodeRecord, RoomSummary } from '../types';
 import { ModalDialog } from './ModalDialog';
@@ -11,6 +12,7 @@ interface OneTimeCodeModalProps {
 }
 
 export function OneTimeCodeModal({ room, onClose, onCodeCreated }: OneTimeCodeModalProps) {
+  const { publicUrl } = useAuth();
   const titleId = useId();
   const [codes, setCodes] = useState<AccessCodeRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -50,7 +52,12 @@ export function OneTimeCodeModal({ room, onClose, onCodeCreated }: OneTimeCodeMo
         bypassWaitingRoom,
         reusable,
       });
-      const url = `${window.location.origin}/join/${encodeURIComponent(res.rawCode)}`;
+      const base =
+        res.publicUrl ||
+        (publicUrl && /^(https?:\/\/)?(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(window.location.origin)
+          ? publicUrl
+          : window.location.origin);
+      const url = res.inviteUrl || `${base}/join/${encodeURIComponent(res.rawCode)}`;
       setFreshLink(url);
       setLabel('');
       try {
@@ -125,18 +132,31 @@ export function OneTimeCodeModal({ room, onClose, onCodeCreated }: OneTimeCodeMo
               <div className="px-3 py-2.5 rounded-xl bg-[#0f1117] font-mono text-xs text-white break-all select-all">
                 {freshLink}
               </div>
-              <button
-                type="button"
-                onClick={copyLink}
-                className="w-full py-2.5 px-3 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
-              >
-                {copied ? (
-                  <Check className="w-3.5 h-3.5" aria-hidden="true" />
-                ) : (
-                  <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
-                )}
-                <span>{copied ? 'Copied to Clipboard!' : 'Copy Client Link'}</span>
-              </button>
+              <div className="flex gap-2">
+                <button
+                  type="button"
+                  onClick={copyLink}
+                  className="flex-1 py-2.5 px-3 rounded-xl bg-[#2d8cff] hover:bg-[#1a78f2] text-white text-xs font-semibold flex items-center justify-center gap-1.5 transition cursor-pointer"
+                >
+                  {copied ? (
+                    <Check className="w-3.5 h-3.5" aria-hidden="true" />
+                  ) : (
+                    <Link2 className="w-3.5 h-3.5" aria-hidden="true" />
+                  )}
+                  <span>{copied ? 'Copied!' : 'Copy Link'}</span>
+                </button>
+                <a
+                  href={`mailto:?subject=${encodeURIComponent(
+                    `Join our meeting: ${room.title}`
+                  )}&body=${encodeURIComponent(
+                    `Hi,\n\nClick this private link to join our browser video meeting (no download or account required):\n${freshLink}\n`
+                  )}`}
+                  className="py-2.5 px-3 rounded-xl bg-white/10 hover:bg-white/15 text-white text-xs font-medium flex items-center justify-center gap-1.5 transition"
+                >
+                  <Mail className="w-3.5 h-3.5" aria-hidden="true" />
+                  <span>Email</span>
+                </a>
+              </div>
             </div>
           )}
 

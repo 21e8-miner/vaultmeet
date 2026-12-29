@@ -1,5 +1,6 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Check, Link2, Lock, Settings2, ShieldCheck, X } from 'lucide-react';
+import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
 import type { AuthMethod, RoomSummary } from '../types';
 
@@ -19,6 +20,7 @@ export function SecurityPopover({
   onUpdateSettings,
   onOpenAccessCodes,
 }: SecurityPopoverProps) {
+  const { publicUrl } = useAuth();
   const containerRef = useRef<HTMLDivElement | null>(null);
   const [copiedLink, setCopiedLink] = useState<string | null>(null);
   const [creating, setCreating] = useState(false);
@@ -42,7 +44,12 @@ export function SecurityPopover({
         bypassWaitingRoom: false,
         reusable: false,
       });
-      const url = `${window.location.origin}/join/${encodeURIComponent(res.rawCode)}`;
+      const base =
+        res.publicUrl ||
+        (publicUrl && /^(https?:\/\/)?(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(window.location.origin)
+          ? publicUrl
+          : window.location.origin);
+      const url = res.inviteUrl || `${base}/join/${encodeURIComponent(res.rawCode)}`;
       setCopiedLink(url);
       try {
         await navigator.clipboard.writeText(url);

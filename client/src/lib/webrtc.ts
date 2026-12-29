@@ -12,6 +12,7 @@ interface PeerEntry {
   videoTransceiver: RTCRtpTransceiver;
   remoteStream: MediaStream;
   pendingCandidates: RTCIceCandidateInit[];
+  disconnectTimer: number | null;
   makingOffer: boolean;
   ignoreOffer: boolean;
   isSettingRemoteAnswerPending: boolean;
@@ -179,6 +180,7 @@ export class WebRTCMesh {
       videoTransceiver,
       remoteStream,
       pendingCandidates: [],
+      disconnectTimer: null,
       makingOffer: false,
       ignoreOffer: false,
       isSettingRemoteAnswerPending: false,
@@ -220,8 +222,36 @@ export class WebRTCMesh {
     };
 
     pc.oniceconnectionstatechange = () => {
-      if (pc.iceConnectionState === 'failed') {
-        pc.restartIce();
+      const state = pc.iceConnectionState;
+      if (state === 'connected' || state === 'completed') {
+        if (entry.disconnectTimer) {
+          window.clearTimeout(entry.disconnectTimer);
+          entry.disconnectTimer = null;
+        }
+      } else if (state === 'disconnected') {
+        // Trigger fast ICE restart at 4s instead of waiting ~30s for 'failed'
+        if (!entry.disconnectTimer) {
+          entry.disconnectTimer = window.setTimeout(() => {
+            entry.disconnectTimer = null;
+            if (pc.iceConnectionState === 'disconnected' || pc.iceConnectionState === 'failed') {
+              try {
+                pc.restartIce();
+              } catch {
+                // ignore
+              }
+            }
+          }, 4000);
+        }
+      } else if (state === 'failed') {
+        if (entry.disconnectTimer) {
+          window.clearTimeout(entry.disconnectTimer);
+          entry.disconnectTimer = null;
+        }
+        try {
+          pc.restartIce();
+        } catch {
+          // ignore
+        }
       }
     };
 
@@ -438,6 +468,10 @@ export class WebRTCMesh {
   removePeer(remotePeerId: string) {
     const entry = this.peers.get(remotePeerId);
     if (!entry) return;
+    if (entry.disconnectTimer) {
+      window.clearTimeout(entry.disconnectTimer);
+      entry.disconnectTimer = null;
+    }
     try {
       entry.pc.close();
     } catch {

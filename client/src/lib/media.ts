@@ -294,6 +294,58 @@ export function mixMicAndDisplayAudio(
 }
 
 /**
+ * Plays a short, pleasant two-note test chime routed to a specific speaker output device
+ * (via setSinkId where supported) so clients can verify their headphones/speakers before joining.
+ */
+export async function playSpeakerTestTone(speakerDeviceId?: string): Promise<void> {
+  const sampleRate = 24000;
+  const durationSec = 0.55;
+  const numSamples = Math.floor(sampleRate * durationSec);
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
+
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) view.setUint8(offset + i, str.charCodeAt(i));
+  };
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true);
+  view.setUint16(22, 1, true);
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
+
+  for (let i = 0; i < numSamples; i++) {
+    const t = i / sampleRate;
+    const freq = t < 0.24 ? 523.25 : 659.25;
+    const localT = t < 0.24 ? t : t - 0.24;
+    const env = Math.min(1, localT / 0.015) * Math.exp(-localT * 9);
+    const sample = Math.sin(2 * Math.PI * freq * t) * env * 0.28;
+    view.setInt16(44 + i * 2, Math.max(-32767, Math.min(32767, Math.round(sample * 32767))), true);
+  }
+
+  const blob = new Blob([buffer], { type: 'audio/wav' });
+  const url = URL.createObjectURL(blob);
+  try {
+    const audio = new Audio(url);
+    if (speakerDeviceId && 'setSinkId' in audio) {
+      const sinkAudio = audio as HTMLAudioElement & { setSinkId?: (id: string) => Promise<void> };
+      await sinkAudio.setSinkId?.(speakerDeviceId).catch(() => {});
+    }
+    await audio.play();
+    audio.onended = () => URL.revokeObjectURL(url);
+  } catch {
+    URL.revokeObjectURL(url);
+  }
+}
+
+/**
  * Gentle synthesized Zoom-style chime (zero external audio files).
  */
 export function playNotificationChime(kind: 'waiting' | 'joined') {

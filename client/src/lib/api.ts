@@ -1,4 +1,10 @@
-import type { AccessCodeRecord, AuditLogEntry, RoomSummary, SessionInfo } from '../types';
+import type {
+  AccessCodeRecord,
+  AuditLogEntry,
+  ChatAttachment,
+  RoomSummary,
+  SessionInfo,
+} from '../types';
 
 export class ApiError extends Error {
   status: number;
@@ -46,19 +52,26 @@ export const api = {
       allowedRoom?: RoomSummary | null;
       demoMode: boolean;
       iceServers?: RTCIceServer[];
+      publicUrl?: string | null;
     }>('/api/auth/me'),
 
   login: (email: string, password: string) =>
-    request<{ authenticated: boolean; session: SessionInfo }>('/api/auth/login', {
-      method: 'POST',
-      body: JSON.stringify({ email, password }),
-    }),
+    request<{ authenticated: boolean; session: SessionInfo; publicUrl?: string | null }>(
+      '/api/auth/login',
+      {
+        method: 'POST',
+        body: JSON.stringify({ email, password }),
+      }
+    ),
 
   register: (payload: { name: string; email: string; password: string; role: 'host' | 'client' }) =>
-    request<{ authenticated: boolean; session: SessionInfo }>('/api/auth/register', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
+    request<{ authenticated: boolean; session: SessionInfo; publicUrl?: string | null }>(
+      '/api/auth/register',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      }
+    ),
 
   previewInvite: (code: string) =>
     request<{
@@ -137,7 +150,12 @@ export const api = {
       reusable?: boolean;
     }
   ) =>
-    request<{ rawCode: string; code: AccessCodeRecord }>(
+    request<{
+      rawCode: string;
+      publicUrl?: string | null;
+      inviteUrl?: string | null;
+      code: AccessCodeRecord;
+    }>(
       `/api/rooms/${encodeURIComponent(roomId)}/codes`,
       {
         method: 'POST',
@@ -150,4 +168,31 @@ export const api = {
       `/api/rooms/${encodeURIComponent(roomId)}/codes/${encodeURIComponent(codeId)}`,
       { method: 'DELETE' }
     ),
+
+  uploadRoomFile: async (
+    roomId: string,
+    file: File,
+    toPeerId?: string | null
+  ): Promise<{ ok: boolean; attachment: ChatAttachment }> => {
+    const headers = new Headers({
+      'X-Requested-With': 'VaultMeet',
+      'Content-Type': 'application/octet-stream',
+      'X-File-Name': encodeURIComponent(file.name),
+      'X-File-Type': file.type || 'application/octet-stream',
+    });
+    if (toPeerId) {
+      headers.set('X-To-Peer-Id', toPeerId);
+    }
+    const res = await fetch(`/api/rooms/${encodeURIComponent(roomId)}/files`, {
+      method: 'POST',
+      headers,
+      body: file,
+      credentials: 'include',
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      throw new ApiError(data?.error || `Upload failed (${res.status})`, res.status);
+    }
+    return data as { ok: boolean; attachment: ChatAttachment };
+  },
 };

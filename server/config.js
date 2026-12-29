@@ -24,7 +24,7 @@ function parseIceServers() {
 
 export const config = {
   port: Number(process.env.PORT || 3456),
-  host: process.env.HOST || '0.0.0.0',
+  host: process.env.HOST || '::',
   nodeEnv: process.env.NODE_ENV || 'development',
   isProd: process.env.NODE_ENV === 'production',
   demoMode: process.env.DEMO_MODE !== 'false',

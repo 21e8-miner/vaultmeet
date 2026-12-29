@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useState } from 'react';
 import {
   Check,
   Clock,
+  Globe,
   Link2,
   Lock,
   LogOut,
@@ -32,7 +33,7 @@ export function HostDashboard({
   bannerMessage,
   onDismissBanner,
 }: HostDashboardProps) {
-  const { session, logout } = useAuth();
+  const { session, logout, publicUrl } = useAuth();
   const isHostUser = session?.role === 'host' && session.authMethod === 'account';
 
   const [rooms, setRooms] = useState<RoomSummary[]>([]);
@@ -83,7 +84,12 @@ export function HostDashboard({
         bypassWaitingRoom: false,
         reusable: false,
       });
-      const url = `${window.location.origin}/join/${encodeURIComponent(res.rawCode)}`;
+      const base =
+        res.publicUrl ||
+        (publicUrl && /^(https?:\/\/)?(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(window.location.origin)
+          ? publicUrl
+          : window.location.origin);
+      const url = res.inviteUrl || `${base}/join/${encodeURIComponent(res.rawCode)}`;
       setLastCopiedLink(url);
       setCopiedRoomId(room.id);
       try {
@@ -155,7 +161,16 @@ export function HostDashboard({
           <span className="font-semibold text-base text-white">VaultMeet</span>
         </div>
 
-        <div className="flex items-center gap-4">
+        <div className="flex items-center gap-3 sm:gap-4">
+          {isHostUser && publicUrl && (
+            <span
+              title={`External clients connect via ${publicUrl}`}
+              className="hidden sm:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-emerald-500/12 border border-emerald-500/25 text-[11px] font-medium text-emerald-300"
+            >
+              <Globe className="w-3 h-3" aria-hidden="true" />
+              <span>Public HTTPS Ready</span>
+            </span>
+          )}
           <span className="text-xs text-slate-300 hidden sm:inline">{session?.displayName}</span>
           <button
             type="button"

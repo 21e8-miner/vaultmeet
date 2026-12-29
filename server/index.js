@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -188,4 +189,58 @@ server.listen(config.port, config.host, () => {
     console.log('    Client: client@vaultmeet.local / ClientSecure!2026');
   }
   console.log('');
+
+  // Self-healing Cloudflare Quick Tunnel so remote clients always get a working HTTPS link
+  const userPinnedPublicUrl = Boolean(process.env.PUBLIC_URL);
+  if (!userPinnedPublicUrl && process.env.DISABLE_AUTO_TUNNEL !== 'true') {
+    const candidates = [
+      'C:\\Program Files (x86)\\cloudflared\\cloudflared.exe',
+      'C:\\Program Files\\cloudflared\\cloudflared.exe',
+      'cloudflared',
+    ];
+    const tryBin = candidates.find((c) => c === 'cloudflared' || fs.existsSync(c)) || 'cloudflared';
+    let shuttingDown = false;
+    let activeTunnel = null;
+
+    const launchTunnel = () => {
+      if (shuttingDown) return;
+      try {
+        const cf = spawn(tryBin, ['tunnel', '--url', `http://127.0.0.1:${config.port}`], {
+          stdio: ['ignore', 'pipe', 'pipe'],
+          windowsHide: true,
+        });
+        activeTunnel = cf;
+        const onData = (chunk) => {
+          const text = chunk.toString('utf8');
+          const match = text.match(/https:\/\/[a-z0-9-]+\.trycloudflare\.com/i);
+          if (match && process.env.PUBLIC_URL !== match[0]) {
+            process.env.PUBLIC_URL = match[0];
+            console.log(`  Public Client HTTPS Tunnel Ready: ${match[0]}`);
+          }
+        };
+        cf.stdout.on('data', onData);
+        cf.stderr.on('data', onData);
+        cf.on('error', () => {});
+        cf.on('close', () => {
+          if (activeTunnel === cf) activeTunnel = null;
+          if (!shuttingDown) {
+            delete process.env.PUBLIC_URL;
+            setTimeout(launchTunnel, 3500).unref?.();
+          }
+        });
+      } catch {
+        // cloudflared unavailable; local mode only
+      }
+    };
+
+    launchTunnel();
+    process.on('exit', () => {
+      shuttingDown = true;
+      try {
+        activeTunnel?.kill();
+      } catch {
+        // ignore
+      }
+    });
+  }
 });

@@ -4,10 +4,10 @@ VaultMeet is a clean, familiar Zoom / Google Meet–style video conferencing app
 
 ## Highlights
 
-- **1-Click Private Client Links**: Hosts click **Copy Client Link** to generate a single-use (or optional multi-client) expiring `/join/VM-XXXX-XXXX` link. Clients open it in any modern browser, enter their name, check their camera, and click **Join Meeting**.
-- **Familiar Zoom & Google Meet UI**: Classic orange **New Meeting** / blue **Join** home screen, Google Meet–style pre-call preview, clean Waiting Room, Gallery & Speaker views, Screen Sharing (with mixed tab audio), **Live Closed Captions (`CC`)**, **Picture-in-Picture (`PiP`)** & double-click tile fullscreen, Reactions & Raise Hand, Group/Direct Chat with clickable links, Zoom keyboard shortcuts (`M`, `V`, `H`, `C`, `P`, `L`, hold `Space` push-to-talk), and local WebM recording.
+- **1-Click Private Client Links (Auto-HTTPS Tunnel Ready)**: Hosts click **Copy Client Link** to generate a single-use (or optional multi-client) expiring `/join/VM-XXXX-XXXX` link. When `cloudflared` is installed locally, VaultMeet automatically starts and supervises a public `https://*.trycloudflare.com` tunnel so remote clients on any device join over HTTPS with zero setup, no downloads, no email, and no password.
+- **Familiar Zoom & Google Meet UI**: Classic orange **New Meeting** / blue **Join** home screen, Google Meet–style pre-call preview (with **Test speaker** chime), live Waiting Room (showing whether the host is in the room + live host status notes), Gallery & Speaker views, Screen Sharing (with mixed tab audio), **Live Closed Captions (`CC`)**, **Picture-in-Picture (`PiP`)** & double-click tile fullscreen, Reactions & Raise Hand, **In-Chat Ephemeral File & Image Sharing** (paperclip + drag-and-drop, wiped from RAM when the call ends), Zoom keyboard shortcuts (`M`, `V`, `H`, `C`, `P`, `L`, hold `Space` push-to-talk), and local WebM recording.
 - **High-Definition WebRTC & Low Latency**:
-  - Pre-gathered ICE pools (`max-bundle` + `rtcpMuxPolicy: 'require'`) and `TCP_NODELAY` signaling for fast joins.
+  - Pre-gathered ICE pools (`max-bundle` + `rtcpMuxPolicy: 'require'`), early ICE candidate buffering, **4-second fast ICE restart** on Wi-Fi/hotspot drops, and `TCP_NODELAY` signaling for fast joins.
   - Preferred `VP9` / `H.264` / `AV1` codecs, adaptive HD bitrates (up to **1080p** + **3.5 Mbps** `detail`-hinted screen sharing + **96 kbps** 48 kHz voice), live quality presets (`Auto 720p HD`, `Full HD 1080p`, `Data Saver 360p`), and live RTT/HD network signal monitoring.
   - Code-split Vite frontend with Brotli/Gzip compression and `O(1)` indexed async server storage.
 - **Security Built In**:

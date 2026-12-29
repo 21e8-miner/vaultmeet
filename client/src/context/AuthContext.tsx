@@ -7,6 +7,7 @@ interface AuthContextValue {
   session: SessionInfo | null;
   allowedRoom: RoomSummary | null;
   demoMode: boolean;
+  publicUrl: string | null;
   iceServers: RTCIceServer[];
   setIceServers: (servers: RTCIceServer[]) => void;
   refresh: () => Promise<void>;
@@ -32,6 +33,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [session, setSession] = useState<SessionInfo | null>(null);
   const [allowedRoom, setAllowedRoom] = useState<RoomSummary | null>(null);
   const [demoMode, setDemoMode] = useState(true);
+  const [publicUrl, setPublicUrl] = useState<string | null>(null);
   const [iceServers, setIceServers] = useState<RTCIceServer[]>([
     { urls: 'stun:stun.l.google.com:19302' },
     { urls: 'stun:stun1.l.google.com:19302' },
@@ -45,6 +47,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       setSession(me.authenticated ? me.session : null);
       setAllowedRoom(me.allowedRoom || null);
       setDemoMode(me.demoMode);
+      setPublicUrl(me.publicUrl || null);
       if (me.iceServers?.length) setIceServers(me.iceServers);
     } catch {
       setSession(null);
@@ -70,6 +73,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const login = useCallback(async (email: string, password: string) => {
     const res = await api.login(email, password);
     setSession(res.session);
+    if (res.publicUrl) setPublicUrl(res.publicUrl);
     setAllowedRoom(null);
     return res.session;
   }, []);
@@ -78,11 +82,27 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     async (payload: { name: string; email: string; password: string; role: 'host' | 'client' }) => {
       const res = await api.register(payload);
       setSession(res.session);
+      if (res.publicUrl) setPublicUrl(res.publicUrl);
       setAllowedRoom(null);
       return res.session;
     },
     []
   );
+
+  // If the host opened localhost before cloudflared finished warming up (~3s), re-check gently
+  useEffect(() => {
+    if (session?.role !== 'host' || publicUrl) return;
+    const isLocal = /^(https?:\/\/)?(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$/i.test(
+      window.location.origin
+    );
+    if (!isLocal) return;
+    const t1 = window.setTimeout(refresh, 2500);
+    const t2 = window.setTimeout(refresh, 6500);
+    return () => {
+      window.clearTimeout(t1);
+      window.clearTimeout(t2);
+    };
+  }, [session?.role, publicUrl, refresh]);
 
   const redeemCode = useCallback(
     async (payload: { code: string; displayName: string; email?: string }) => {
@@ -107,6 +127,7 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         session,
         allowedRoom,
         demoMode,
+        publicUrl,
         iceServers,
         setIceServers,
         refresh,

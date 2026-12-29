@@ -127,11 +127,120 @@ export class SignalingHub {
         participants: new Map(),
         waiting: new Map(),
         chatHistory: [],
+        files: new Map(),
+        filesTotalBytes: 0,
+        waitingMessage: null,
         startedAt: Date.now(),
       };
       this.rooms.set(roomId, state);
     }
     return state;
+  }
+
+  isHostPresent(state) {
+    if (!state) return false;
+    for (const p of state.participants.values()) {
+      if (p.isHost) return true;
+    }
+    return false;
+  }
+
+  notifyWaitingRoomStatus(roomId) {
+    const state = this.rooms.get(roomId);
+    if (!state || state.waiting.size === 0) return;
+    const payload = JSON.stringify({
+      type: 'waiting-status',
+      hostPresent: this.isHostPresent(state),
+      waitingMessage: state.waitingMessage,
+    });
+    for (const waiter of state.waiting.values()) {
+      if (waiter.ws && waiter.ws.readyState === 1) {
+        waiter.ws.send(payload);
+      }
+    }
+  }
+
+  findAdmittedParticipantBySession(roomId, sessionId) {
+    const state = this.rooms.get(roomId);
+    if (!state) return null;
+    for (const p of state.participants.values()) {
+      if (p.sessionId === sessionId) return p;
+    }
+    return null;
+  }
+
+  shareEphemeralFile(roomId, sender, { name, mimeType, buffer, toPeerId }) {
+    const state = this.rooms.get(roomId);
+    if (!state) return null;
+
+    const MAX_ROOM_FILE_BYTES = 50 * 1024 * 1024;
+    while (
+      state.files.size > 0 &&
+      state.filesTotalBytes + buffer.length > MAX_ROOM_FILE_BYTES
+    ) {
+      const oldestKey = state.files.keys().next().value;
+      const oldest = state.files.get(oldestKey);
+      state.files.delete(oldestKey);
+      state.filesTotalBytes = Math.max(0, state.filesTotalBytes - (oldest?.size || 0));
+    }
+
+    const fileId = generateId('file');
+    const targetPeer = toPeerId ? state.participants.get(toPeerId) : null;
+    const isImage = ['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(mimeType);
+
+    const record = {
+      id: fileId,
+      name,
+      mimeType,
+      size: buffer.length,
+      buffer,
+      allowedPeerIds: targetPeer ? new Set([sender.peerId, targetPeer.peerId]) : null,
+      createdAt: Date.now(),
+    };
+    state.files.set(fileId, record);
+    state.filesTotalBytes += buffer.length;
+
+    const attachment = {
+      id: fileId,
+      name,
+      mimeType,
+      size: buffer.length,
+      isImage,
+      url: `/api/rooms/${encodeURIComponent(roomId)}/files/${encodeURIComponent(fileId)}`,
+    };
+
+    const messageObj = {
+      id: generateId('msg'),
+      senderPeerId: sender.peerId,
+      senderName: sender.name,
+      senderRole: sender.isHost ? 'host' : 'client',
+      authMethod: sender.authMethod,
+      text: `Shared ${name}`,
+      attachment,
+      isDirect: Boolean(targetPeer),
+      toPeerId: targetPeer ? targetPeer.peerId : null,
+      toName: targetPeer ? targetPeer.name : null,
+      timestamp: Date.now(),
+    };
+
+    if (targetPeer) {
+      safeSend(sender.ws, { type: 'chat-message', message: messageObj });
+      if (targetPeer.peerId !== sender.peerId) {
+        safeSend(targetPeer.ws, { type: 'chat-message', message: messageObj });
+      }
+    } else {
+      state.chatHistory.push(messageObj);
+      if (state.chatHistory.length > 100) state.chatHistory.shift();
+      this.broadcastToRoom(roomId, { type: 'chat-message', message: messageObj });
+    }
+
+    return messageObj;
+  }
+
+  getEphemeralFile(roomId, fileId) {
+    const state = this.rooms.get(roomId);
+    if (!state) return null;
+    return state.files.get(fileId) || null;
   }
 
   getRoomStats(roomId) {
@@ -293,6 +402,9 @@ export class SignalingHub {
     if (removedParticipant) {
       state.participants.delete(peerId);
       this.broadcastToRoom(roomId, { type: 'peer-left', peerId });
+      if (removedParticipant.isHost) {
+        this.notifyWaitingRoomStatus(roomId);
+      }
     }
 
     const removedWaiter = state.waiting.get(peerId);
@@ -394,6 +506,8 @@ export class SignalingHub {
           type: 'waiting-room',
           selfPeerId: peerId,
           room: serializeRoom(room),
+          hostPresent: this.isHostPresent(state),
+          waitingMessage: state.waitingMessage,
         });
         this.notifyHostsWaitingList(room.id);
 
@@ -442,8 +556,13 @@ export class SignalingHub {
         startedAt: state.startedAt,
         participants: [...existingPeers, serializeParticipant(participant)],
         waiting: isHost ? Array.from(state.waiting.values()).map(serializeWaiting) : [],
+        waitingMessage: isHost ? state.waitingMessage : null,
         chatHistory: state.chatHistory.filter((m) => !m.isDirect),
       });
+
+      if (isHost) {
+        this.notifyWaitingRoomStatus(room.id);
+      }
 
       this.broadcastToRoom(
         room.id,
@@ -582,6 +701,7 @@ export class SignalingHub {
     if (msg.type === 'admit-peer') {
       const waiter = state.waiting.get(msg.targetPeerId);
       if (waiter) this.admitWaiter(room, state, waiter);
+      if (state.waiting.size === 0) state.waitingMessage = null;
       return;
     }
 
@@ -589,6 +709,19 @@ export class SignalingHub {
       for (const waiter of Array.from(state.waiting.values())) {
         this.admitWaiter(room, state, waiter);
       }
+      state.waitingMessage = null;
+      return;
+    }
+
+    if (msg.type === 'host-waiting-message') {
+      const note = sanitizeText(msg.text || '', 180);
+      state.waitingMessage = note || null;
+      this.notifyWaitingRoomStatus(roomId);
+      safeSend(self.ws, {
+        type: 'waiting-status',
+        hostPresent: true,
+        waitingMessage: state.waitingMessage,
+      });
       return;
     }
 

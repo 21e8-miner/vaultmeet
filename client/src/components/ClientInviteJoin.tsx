@@ -7,6 +7,7 @@ import {
   MicOff,
   Video,
   VideoOff,
+  Volume2,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../lib/api';
@@ -14,6 +15,7 @@ import {
   acquireUserMedia,
   createAudioLevelMonitor,
   enumerateMediaDevices,
+  playSpeakerTestTone,
   stopMediaStream,
   subscribeDeviceChanges,
 } from '../lib/media';
@@ -71,6 +73,7 @@ export function ClientInviteJoin({ inviteCode, onJoined, onCancel }: ClientInvit
   const [mediaWarning, setMediaWarning] = useState<string | null>(null);
   const [loadingMedia, setLoadingMedia] = useState(true);
   const [hasCameraTrack, setHasCameraTrack] = useState(false);
+  const [testingSpeaker, setTestingSpeaker] = useState(false);
 
   // 1. Verify invite link + prefetch MeetingRoom chunk in parallel
   useEffect(() => {
@@ -483,6 +486,19 @@ export function ClientInviteJoin({ inviteCode, onJoined, onCancel }: ClientInvit
                       </select>
                     </div>
                   )}
+                  <button
+                    type="button"
+                    disabled={testingSpeaker}
+                    onClick={async () => {
+                      setTestingSpeaker(true);
+                      await playSpeakerTestTone(speakerDeviceId || undefined);
+                      window.setTimeout(() => setTestingSpeaker(false), 600);
+                    }}
+                    className="w-full py-1.5 px-3 rounded-lg bg-white/[0.07] hover:bg-white/[0.13] text-slate-200 flex items-center justify-center gap-1.5 transition cursor-pointer"
+                  >
+                    <Volume2 className="w-3.5 h-3.5 text-[#2d8cff]" aria-hidden="true" />
+                    <span>{testingSpeaker ? 'Playing test chime…' : 'Test speaker'}</span>
+                  </button>
                 </div>
               )}
             </div>

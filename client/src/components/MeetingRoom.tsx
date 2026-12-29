@@ -12,6 +12,7 @@ import {
   UserCheck,
 } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
+import { api } from '../lib/api';
 import { LiveCaptionTranscriber, isLiveCaptionsSupported } from '../lib/captions';
 import {
   acquireScreenWakeLock,
@@ -141,6 +142,8 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
 
   const [participants, setParticipants] = useState<Participant[]>([]);
   const [waiting, setWaiting] = useState<WaitingGuest[]>([]);
+  const [waitingHostPresent, setWaitingHostPresent] = useState(false);
+  const [waitingMessage, setWaitingMessage] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [unreadChat, setUnreadChat] = useState(0);
   const [reactions, setReactions] = useState<FloatingReaction[]>([]);
@@ -416,7 +419,17 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
         if (msg.type === 'waiting-room') {
           setSelfPeerId(msg.selfPeerId);
           setRoom(msg.room);
+          setWaitingHostPresent(Boolean(msg.hostPresent));
+          setWaitingMessage(msg.waitingMessage || null);
           setPhase('waiting');
+          return;
+        }
+
+        if (msg.type === 'waiting-status') {
+          if (typeof msg.hostPresent === 'boolean') {
+            setWaitingHostPresent(msg.hostPresent);
+          }
+          setWaitingMessage(msg.waitingMessage || null);
           return;
         }
 
@@ -428,6 +441,7 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
           setStartedAt(msg.startedAt || Date.now());
           setParticipants(msg.participants || []);
           setWaiting(msg.waiting || []);
+          setWaitingMessage(msg.waitingMessage || null);
           setMessages(msg.chatHistory || []);
           setPhase('in-call');
 
@@ -965,6 +979,29 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
   const handleOpenInvite = useCallback(() => setShowCodeModal(true), []);
   const handleToggleMirror = useCallback(() => setMirrorVideo((m) => !m), []);
 
+  const handleUploadFile = useCallback(
+    async (file: File, toPeerId: string | null) => {
+      if (file.size > 10 * 1024 * 1024) {
+        showToast('Files must be 10 MB or smaller.');
+        return;
+      }
+      try {
+        await api.uploadRoomFile(room.id, file, toPeerId);
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : 'Unable to share file.');
+      }
+    },
+    [room.id, showToast]
+  );
+
+  const handleSendWaitingMessage = useCallback(
+    (text: string) => {
+      sendWs({ type: 'host-waiting-message', text });
+      showToast(text ? 'Sent note to waiting room' : 'Cleared waiting room note');
+    },
+    [sendWs, showToast]
+  );
+
   const handleLeave = useCallback(() => {
     intentionalCloseRef.current = true;
     onExit('You left the meeting.');
@@ -1024,6 +1061,8 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
         localStream={localStream}
         videoEnabled={videoEnabled}
         mirrorVideo={mirrorVideo}
+        hostPresent={waitingHostPresent}
+        waitingMessage={waitingMessage}
         onLeave={() => {
           intentionalCloseRef.current = true;
           onExit('You left the waiting room.');
@@ -1254,14 +1293,17 @@ export function MeetingRoom({ initialRoom, preJoin, initialStream, onExit }: Mee
             isHost={isHost}
             participants={participants}
             waiting={waiting}
+            waitingMessage={waitingMessage}
             messages={messages}
             onAdmitPeer={(id) => sendWs({ type: 'admit-peer', targetPeerId: id })}
             onAdmitAll={() => sendWs({ type: 'admit-all' })}
             onDenyPeer={(id) => sendWs({ type: 'deny-peer', targetPeerId: id })}
+            onSendWaitingMessage={handleSendWaitingMessage}
             onMutePeer={handleHostMute}
             onMuteAll={() => sendWs({ type: 'host-mute-all' })}
             onRemovePeer={handleHostRemove}
             onSendChat={(text, toPeerId) => sendWs({ type: 'chat', text, toPeerId })}
+            onUploadFile={handleUploadFile}
             onOpenAccessCodes={handleOpenInvite}
           />
         )}
